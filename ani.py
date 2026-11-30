@@ -777,6 +777,39 @@ def fetch_va_groups(va_name):
                 
     return results
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_character_va_name(character_id, anime_id):
+    if not character_id or not anime_id:
+        return ""
+    query = '''
+    query ($id: Int) {
+      Media (id: $id) {
+        characters (perPage: 50) {
+          edges {
+            node {
+              id
+            }
+            voiceActors (language: JAPANESE) {
+              name { full native }
+            }
+          }
+        }
+      }
+    }
+    '''
+    data, errors = safe_anilist_request(query, {'id': int(anime_id)})
+    if not data:
+        return ""
+    edges = data.get('Media', {}).get('characters', {}).get('edges') or []
+    for edge in edges:
+        node = edge.get('node') or {}
+        if node.get('id') == int(character_id):
+            vas = edge.get('voiceActors') or []
+            if vas:
+                va_info = vas[0].get('name') or {}
+                return va_info.get('full') or va_info.get('native') or ""
+    return ""
+
 # --- 캐릭터 이름 검색 시 해당 캐릭터의 출연 작품을 조회하는 함수 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_character_groups(character_name):
@@ -2617,15 +2650,32 @@ elif new_char_search:
         for g_idx, group in enumerate(filtered_character_groups):
             avatar_html = f'<img src="{group["character_image"]}" class="va-section-avatar" />' if group.get("character_image") else ''
             native_info = f"({group['name_native']})" if group.get('name_native') else ""
-            st.markdown(f"""
-            <div class="va-section-header">
-                {avatar_html}
-                <div>
-                    <div class="va-section-name">👤 {group['name_full']} {native_info}</div>
-                    <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
+            first_anime_id = group['roles'][0]['anime_id'] if group.get('roles') else None
+            va_name = get_character_va_name(group.get('character_id'), first_anime_id)
+
+            hdr_col1, hdr_col2 = st.columns([6, 2])
+            with hdr_col1:
+                st.markdown(f"""
+                <div class="va-section-header" style="margin-top: 15px; margin-bottom: 12px;">
+                    {avatar_html}
+                    <div>
+                        <div class="va-section-name">👤 {group['name_full']} {native_info}</div>
+                        <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
+                    </div>
                 </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
+            with hdr_col2:
+                st.write("<div style='height: 22px;'></div>", unsafe_allow_html=True)
+                if va_name:
+                    if st.button(f"🎙️ 성우 검색 ({va_name})", key=f"btn_char_to_va_{g_idx}_{group.get('character_id', g_idx)}", use_container_width=True):
+                        st.query_params.clear()
+                        st.query_params["va"] = va_name
+                        st.session_state.all_media = []
+                        st.session_state.page = 1
+                        st.rerun()
+                else:
+                    st.button("🎙️ 성우 정보 없음", key=f"btn_char_no_va_{g_idx}_{group.get('character_id', g_idx)}", disabled=True, use_container_width=True)
+
             roles = group['roles']
             for i in range(0, len(roles), 6):
                 cols = st.columns(6)

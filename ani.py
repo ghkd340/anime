@@ -1323,20 +1323,22 @@ def show_anime_modal_dialog(anime):
                             st.rerun()
                     elif status == "dropped":
                         if st.button("보관으로 변경", key=f"dlg_btn_drop_to_wish_{a_id}_{ac}", use_container_width=True):
-                            st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": 0, "status": "wish"}
-                            update_db(a_id, "add", 0.0, u_comment, 0, status="wish")
-                            st.session_state.action_cnt += 1
-                            st.rerun()
+                            st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "wish"}
+                        update_db(a_id, "add", 0.0, u_comment, u_count, status="wish")
+                        st.session_state.action_cnt += 1
+                        st.rerun()
                 
                 with bu2:
-                    if st.button("기록 업데이트", key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
+                    btn_update_label = "기록 업데이트" if status == "wish" else "코멘트 업데이트"
+                    if st.button(btn_update_label, key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
+                        save_count = u_count if status == "wish" else w_data.get("count", 0)
                         st.session_state.watched_list[a_id] = {
-                            "rating": u_score,
+                            "rating": w_data.get("rating", 0.0),
                             "comment": u_comment,
-                            "count": u_count,
+                            "count": save_count,
                             "status": status,
                         }
-                        update_db(a_id, "add", u_score, u_comment, u_count, status=status)
+                        update_db(a_id, "add", w_data.get("rating", 0.0), u_comment, save_count, status=status)
                         st.session_state.action_cnt += 1
                         st.rerun()
 
@@ -1365,8 +1367,8 @@ def show_anime_modal_dialog(anime):
                 with bw1:
                     if st.button("보관(볼 작품)", key=f"dlg_btn_wish_{a_id}_{ac}", use_container_width=True):
                         if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                        st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": 0, "status": "wish"}
-                        update_db(a_id, "add", 0.0, u_comment, 0, status="wish")
+                        st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "wish"}
+                        update_db(a_id, "add", 0.0, u_comment, u_count, status="wish")
                         st.session_state.action_cnt += 1
                         st.rerun()
                 with bw2:
@@ -2722,7 +2724,9 @@ elif new_studio_search:
                     
                     if is_w:
                         if status == "wish":
-                            badge_html = '<div class="wish-badge">✓ 보관</div>'
+                            wish_ep = w_data.get("count", 0)
+                            wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
+                            badge_html = f'<div class="wish-badge">✓ 보관{wish_ep_str}</div>'
                         elif status == "dropped":
                             drop_ep = w_data.get("count", 0)
                             ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
@@ -2794,7 +2798,9 @@ else:
                     
                     if is_w:
                         if status == "wish":
-                            badge_html = '<div class="wish-badge">✓ 보관</div>'
+                            wish_ep = w_data.get("count", 0)
+                            wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
+                            badge_html = f'<div class="wish-badge">✓ 보관{wish_ep_str}</div>'
                         elif status == "dropped":
                             drop_ep = w_data.get("count", 0)
                             ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""

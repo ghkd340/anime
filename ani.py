@@ -1396,49 +1396,51 @@ def show_anime_modal_dialog(anime):
             st.info("등록된 등장인물 및 성우 정보가 없습니다.")
         else:
             st.caption("💡 성우 버튼을 클릭하면 해당 성우의 다른 출연작들을 검색합니다.")
-            cols = st.columns(3)
-            for idx, edge in enumerate(char_edges):
-                char_node = edge.get('node', {})
-                char_name = char_node.get('name', {}).get('native') or char_node.get('name', {}).get('full') or "Unknown"
-                char_img = char_node.get('image', {}).get('medium') or "https://via.placeholder.com/60x80?text=No+Image"
-                role = edge.get('role', 'Main')
-                role_label = "Main" if role == "MAIN" else "Supporting"
-                
-                vas = edge.get('voiceActors', [])
-                va = vas[0] if vas else None
-                va_full_name = va.get('name', {}).get('full', "") if va else ""
-                va_native_name = va.get('name', {}).get('native', "") if va else ""
-                va_img = va.get('image', {}).get('medium') if va else "https://via.placeholder.com/60x80?text=No+Image"
-                va_lang = va.get('languageV2', 'Japanese') if va else ""
-                
-                with cols[idx % 3]:
-                    st.markdown(f"""
-                    <div class="char-card">
-                        <div class="char-side">
-                            <img src="{char_img}" class="char-img" />
-                            <div class="char-meta">
-                                <div class="char-name" title="{char_name}">{char_name}</div>
-                                <div class="char-sub">{role_label}</div>
-                            </div>
-                        </div>
-                        <div class="va-side">
-                            <div class="va-meta">
-                                <div class="char-sub">{va_lang}</div>
-                                <div class="char-sub" style="font-weight:600; color:var(--text-color);" title="{va_native_name}">{va_native_name}</div>
-                            </div>
-                            <img src="{va_img}" class="va-img" />
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
+            for row_start in range(0, len(char_edges), 3):
+                row_cols = st.columns(3)
+                for col_idx, edge in enumerate(char_edges[row_start:row_start + 3]):
+                    idx = row_start + col_idx
+                    char_node = edge.get('node', {})
+                    char_name = char_node.get('name', {}).get('native') or char_node.get('name', {}).get('full') or "Unknown"
+                    char_img = char_node.get('image', {}).get('medium') or "https://via.placeholder.com/60x80?text=No+Image"
+                    role = edge.get('role', 'Main')
+                    role_label = "Main" if role == "MAIN" else "Supporting"
                     
-                    if va_full_name:
-                        if st.button(f"🎙️ {va_full_name}", key=f"btn_filter_va_{a_id}_{idx}", use_container_width=True):
-                            st.query_params.clear()
-                            st.query_params["va"] = va_full_name
-                            st.session_state.all_media = []
-                            st.session_state.page = 1
-                            st.rerun()
-                    st.write("")
+                    vas = edge.get('voiceActors', [])
+                    va = vas[0] if vas else None
+                    va_full_name = va.get('name', {}).get('full', "") if va else ""
+                    va_native_name = va.get('name', {}).get('native', "") if va else ""
+                    va_img = va.get('image', {}).get('medium') if va else "https://via.placeholder.com/60x80?text=No+Image"
+                    va_lang = va.get('languageV2', 'Japanese') if va else ""
+                    
+                    with row_cols[col_idx]:
+                        st.markdown(f"""
+                        <div class="char-card">
+                            <div class="char-side">
+                                <img src="{char_img}" class="char-img" />
+                                <div class="char-meta">
+                                    <div class="char-name" title="{char_name}">{char_name}</div>
+                                    <div class="char-sub">{role_label}</div>
+                                </div>
+                            </div>
+                            <div class="va-side">
+                                <div class="va-meta">
+                                    <div class="char-sub">{va_lang}</div>
+                                    <div class="char-sub" style="font-weight:600; color:var(--text-color);" title="{va_native_name}">{va_native_name}</div>
+                                </div>
+                                <img src="{va_img}" class="va-img" />
+                            </div>
+                        </div>
+                        """, unsafe_allow_html=True)
+                        
+                        if va_full_name:
+                            if st.button(f"🎙️ {va_full_name}", key=f"btn_filter_va_{a_id}_{idx}", use_container_width=True):
+                                st.query_params.clear()
+                                st.query_params["va"] = va_full_name
+                                st.session_state.all_media = []
+                                st.session_state.page = 1
+                                st.rerun()
+                        st.write("")
 
     # 4. 시청 플랫폼 탭
     with tab_watch:

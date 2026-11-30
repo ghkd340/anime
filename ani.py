@@ -1268,7 +1268,18 @@ def show_anime_modal_dialog(anime):
     # 1. 내 기록 & 평점 탭
     with tab_record:
         if not st.session_state.logged_in:
-            st.warning("🔒 시청 기록과 평점을 남기려면 사이드바에서 구글 로그인을 진행해주세요.")
+            st.info("🔒 시청 기록과 평점을 남기려면 구글 로그인이 필요합니다.")
+            flow = get_google_auth_flow()
+            if flow:
+                if 'google_auth_url' not in st.session_state or st.session_state.get('code_verifier') is None:
+                    auth_url, state = flow.authorization_url(prompt='consent', access_type='offline')
+                    st.session_state.google_auth_url = auth_url
+                    st.session_state.code_verifier = flow.code_verifier
+                    oauth_storage[state] = flow.code_verifier
+                st.markdown(
+                    f'<a href="{st.session_state.google_auth_url}" target="_blank" class="google-login-btn">구글 로그인</a>',
+                    unsafe_allow_html=True,
+                )
         else:
             ac = st.session_state.action_cnt
             current_watched = st.session_state.watched_list or {}

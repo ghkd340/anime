@@ -712,7 +712,7 @@ def fetch_va_groups(va_name):
         roles = []
         page = 1
         
-        while page <= 10:  # 🚀 성우 1명당 최대 500개까지 전수 수집하도록 상향
+        while page <= 10:
             res_data, res_err = safe_anilist_request(media_query, {'id': s_id, 'page': page})
             if not res_data or not res_data.get('Staff'):
                 break
@@ -723,8 +723,12 @@ def fetch_va_groups(va_name):
                 break
                 
             for e in edges:
-                node = e.get('node') or {}
-                chars = e.get('characters') or []
+                if not isinstance(e, dict):
+                    continue
+                node = e.get('node')
+                if not isinstance(node, dict):
+                    continue
+                chars = [c for c in (e.get('characters') or []) if isinstance(c, dict)]
                 media_id = node.get('id')
                 
                 if node.get('type') == 'ANIME' and node.get('format') != 'MUSIC' and media_id and chars:
@@ -772,6 +776,88 @@ def fetch_va_groups(va_name):
                 results.append(res)
                 
     return results
+
+# --- 캐릭터 이름 검색 시 해당 캐릭터의 출연 작품을 조회하는 함수 ---
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_character_groups(character_name):
+    if not character_name: return []
+
+    character_search_query = '''
+    query ($name: String) {
+      Page(page: 1, perPage: 8) {
+        characters(search: $name, sort: SEARCH_MATCH) {
+          id
+          name { full native }
+          image { large medium }
+        }
+      }
+    }
+    '''
+    data, errors = safe_anilist_request(character_search_query, {'name': character_name})
+    if not data or not data.get('Page', {}).get('characters'):
+        return []
+
+    media_query = '''
+    query ($id: Int, $page: Int) {
+      Character(id: $id) {
+        media(page: $page, perPage: 50, sort: POPULARITY_DESC, type: ANIME) {
+          pageInfo { hasNextPage }
+          nodes {
+            id
+            title { native romaji }
+            coverImage { large extraLarge }
+            season
+            seasonYear
+            genres
+            isAdult
+            averageScore
+            popularity
+            startDate { year month day }
+            format
+            studios(isMain: true) { nodes { id name } }
+          }
+        }
+      }
+    }
+    '''
+    results = []
+    for character in data['Page']['characters']:
+        roles = []
+        for page in range(1, 11):
+            media_data, media_errors = safe_anilist_request(media_query, {'id': character['id'], 'page': page})
+            if not media_data or not media_data.get('Character'):
+                break
+            media_result = media_data['Character'].get('media') or {}
+            for anime in media_result.get('nodes') or []:
+                if anime.get('format') == 'MUSIC':
+                    continue
+                roles.append({
+                    'anime_id': anime['id'],
+                    'anime_title': anime.get('title', {}).get('native') or anime.get('title', {}).get('romaji') or 'Unknown',
+                    'anime_cover': anime.get('coverImage', {}).get('large') or anime.get('coverImage', {}).get('extraLarge') or 'https://via.placeholder.com/60x80?text=No+Image',
+                    'char_img': character.get('image', {}).get('large') or character.get('image', {}).get('medium') or 'https://via.placeholder.com/150x220?text=NO+IMAGE',
+                    'char_name': character.get('name', {}).get('native') or character.get('name', {}).get('full') or 'Unknown',
+                    'season': anime.get('season'),
+                    'seasonYear': anime.get('seasonYear'),
+                    'genres': anime.get('genres') or [],
+                    'isAdult': anime.get('isAdult', False),
+                    'averageScore': anime.get('averageScore') or 0,
+                    'popularity': anime.get('popularity') or 0,
+                    'startDate': anime.get('startDate') or {},
+                    'format': anime.get('format'),
+                })
+            if not media_result.get('pageInfo', {}).get('hasNextPage'):
+                break
+        if roles:
+            results.append({
+                'character_id': character['id'],
+                'name_full': character.get('name', {}).get('full') or 'Unknown',
+                'name_native': character.get('name', {}).get('native') or '',
+                'character_image': character.get('image', {}).get('large') or character.get('image', {}).get('medium') or '',
+                'roles': roles
+            })
+    return results
+
 
 # --- 제작사 검색 시 제작사의 모든 작품을 한 번에 가져오는 전용 함수 ---
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -1743,43 +1829,157 @@ with st.sidebar:
     st.header("🔍 검색 및 필터")
 
     def reset_all_filters():
-        for key in ["q", "va", "studio", "year", "season", "genres", "ex_genres", "watch", "adult"]:
+        # 1. URL 파라미터 삭제 (성인물 포함 'adult'는 제외)
+        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch"]:
             if key in st.query_params:
                 del st.query_params[key]
         
-        st.session_state.search_input = ""
-        st.session_state.va_search_input = ""
-        st.session_state.studio_search_input = ""
-        st.session_state.prev_q = ""
-        st.session_state.prev_va = ""
-        st.session_state.prev_studio = ""
+        # 2. 검색어 상태 초기화 (기존 4개 검색창 및 통합 검색창 모두 대응)
+        for k in ["search_input", "va_search_input", "char_search_input", "studio_search_input",
+                  "prev_q", "prev_va", "prev_char", "prev_studio", "unified_search_input"]:
+            if k in st.session_state:
+                st.session_state[k] = ""
+        if "search_type_select" in st.session_state:
+            st.session_state.search_type_select = "제목"
+        if "prev_unified_search" in st.session_state:
+            st.session_state.prev_unified_search = ("제목", "")
+        
+        # 3. 필터 위젯 상태 초기화 (성인물 포함 'adult_filter'는 제외)
+        st.session_state.year_filter = "전체"
+        st.session_state.season_filter = "전체"
+        st.session_state.genre_filter = []
+        st.session_state.ex_genre_filter = []
+        if "watch_filter" in st.session_state:
+            st.session_state.watch_filter = "전체"
+        
+        # 4. 목록 및 페이지 상태 초기화
         st.session_state.all_media = []
         st.session_state.page = 1
         st.session_state.api_page = 1
+        st.session_state.has_next = True
+        st.session_state.is_random_mode = False
+        st.session_state.random_media = None
 
+# 현재 URL 쿼리 파라미터에서 검색어 및 검색 타입 파악
     search_q = st.query_params.get("q", "")
     search_va = st.query_params.get("va", "")
+    search_char = st.query_params.get("char", "")
     search_studio = st.query_params.get("studio", "")
-    
-    if "prev_q" not in st.session_state: st.session_state.prev_q = search_q
-    if "prev_va" not in st.session_state: st.session_state.prev_va = search_va
-    if "prev_studio" not in st.session_state: st.session_state.prev_studio = search_studio
-        
-    if search_q != st.session_state.prev_q:
-        st.session_state.search_input = search_q
-        st.session_state.prev_q = search_q
-        
-    if search_va != st.session_state.prev_va:
-        st.session_state.va_search_input = search_va
-        st.session_state.prev_va = search_va
 
-    if search_studio != st.session_state.prev_studio:
-        st.session_state.studio_search_input = search_studio
-        st.session_state.prev_studio = search_studio
-        
-    new_search = st.text_input("제목 검색", placeholder="영문 또는 일문 제목", key="search_input")
-    new_va_search = st.text_input("성우 검색", placeholder="성우 이름 (영문/일문)", key="va_search_input")
-    new_studio_search = st.text_input("제작사 검색", placeholder="예: MAPPA, Kyoto Animation", key="studio_search_input")
+    search_types = ["제목", "성우", "캐릭터", "제작사"]
+    type_param_map = {"제목": "q", "성우": "va", "캐릭터": "char", "제작사": "studio"}
+    placeholder_map = {
+        "제목": "영문 또는 일문 제목",
+        "성우": "성우 이름 (영문/일문)",
+        "캐릭터": "캐릭터 이름 (영문/일문)",
+        "제작사": "예: MAPPA, Kyoto Animation"
+    }
+
+    # 외부 버튼(모달 내 성우/제작사/제목 클릭 등)으로 query_params가 바뀐 경우 동기화
+    if search_va:
+        active_type = "성우"
+        active_query = search_va
+    elif search_char:
+        active_type = "캐릭터"
+        active_query = search_char
+    elif search_studio:
+        active_type = "제작사"
+        active_query = search_studio
+    else:
+        active_type = st.session_state.get("search_type_select", "제목")
+        active_query = search_q
+
+    if "prev_unified_search" not in st.session_state:
+        st.session_state.prev_unified_search = (active_type, active_query)
+
+    if (active_type, active_query) != st.session_state.prev_unified_search:
+        st.session_state.unified_search_input = active_query
+        st.session_state.search_type_select = active_type
+        st.session_state.prev_unified_search = (active_type, active_query)
+
+    # 1) 통합 검색창
+    typed_query = st.text_input(
+        "검색",
+        placeholder=placeholder_map.get(active_type, "검색어 입력"),
+        key="unified_search_input",
+        label_visibility="collapsed"
+    )
+
+    # 2) 검색창 아래 작은 셀렉트박스
+    selected_type = st.selectbox(
+        "검색 대상",
+        search_types,
+        index=search_types.index(active_type),
+        key="search_type_select",
+        label_visibility="collapsed"
+    )
+
+    # 모바일 키보드 처리 스크립트 (통합 검색창 및 검색 대상 셀렉트박스 반영)
+    st.components.v1.html("""
+        <script>
+            function setupInputs() {
+                const doc = window.parent.document;
+                const inputs = doc.querySelectorAll('input');
+                const searchPlaceholders = ["영문 또는 일문 제목", "성우 이름 (영문/일문)", "캐릭터 이름 (영문/일문)", "예: MAPPA, Kyoto Animation", "검색어 입력"];
+                
+                inputs.forEach(input => {
+                    if (searchPlaceholders.includes(input.placeholder)) {
+                        input.type = "search";
+                        input.setAttribute("enterkeyhint", "search");
+                        input.addEventListener("keydown", (e) => {
+                            if (e.key === "Enter") input.blur();
+                        });
+                        return;
+                    }
+                    
+                    const container = input.closest('div[data-testid="stSelectbox"], div[data-testid="stMultiSelect"]');
+                    if (container) {
+                        const label = container.querySelector('label');
+                        const labelText = label ? label.textContent.trim() : "";
+                        const targetLabels = ["검색 대상", "년도", "분기", "포함 장르", "제외 장르", "시청 여부", "시간 단위", "정렬 방식", "표시할 플랫폼 선택"];
+                        
+                        if (targetLabels.includes(labelText)) {
+                            input.setAttribute('inputmode', 'none');
+                            input.setAttribute('readonly', 'true');
+                            input.style.cursor = 'pointer';
+                        }
+                    }
+                });
+            }
+
+            setupInputs();
+
+            const observer = new MutationObserver((mutations) => {
+                setupInputs();
+            });
+
+            observer.observe(window.parent.document.body, {
+                childList: true,
+                subtree: true
+            });
+
+            window.parent.addEventListener('popstate', function(event) {
+                window.parent.location.reload();
+            });
+        </script>
+    """, height=0)
+
+    # 검색어나 검색 대상이 변경되었을 때 URL 파라미터 업데이트
+    if (selected_type, typed_query) != (active_type, active_query):
+        for p in ["q", "va", "char", "studio"]:
+            if p in st.query_params:
+                del st.query_params[p]
+        if typed_query:
+            st.query_params[type_param_map[selected_type]] = typed_query
+        st.session_state.prev_unified_search = (selected_type, typed_query)
+        st.session_state.page = 1
+        st.rerun()
+
+    # 기존 아래쪽 로직이 그대로 동작하도록 변수 매핑 유지
+    new_search = typed_query if selected_type == "제목" else ""
+    new_va_search = typed_query if selected_type == "성우" else ""
+    new_char_search = typed_query if selected_type == "캐릭터" else ""
+    new_studio_search = typed_query if selected_type == "제작사" else ""
 
     st.components.v1.html("""
         <script>
@@ -1788,7 +1988,7 @@ with st.sidebar:
                 const inputs = doc.querySelectorAll('input');
                 
                 inputs.forEach(input => {
-                    if (input.placeholder === "영문 또는 일문 제목" || input.placeholder === "성우 이름 (영문/일문)" || input.placeholder === "예: MAPPA, Kyoto Animation") {
+                    if (input.placeholder === "영문 또는 일문 제목" || input.placeholder === "성우 이름 (영문/일문)" || input.placeholder === "캐릭터 이름 (영문/일문)" || input.placeholder === "예: MAPPA, Kyoto Animation") {
                         input.type = "search";
                         input.setAttribute("enterkeyhint", "search");
                         input.addEventListener("keydown", (e) => {
@@ -1832,6 +2032,7 @@ with st.sidebar:
     if new_search != search_q:
         if "va" in st.query_params: del st.query_params["va"]
         if "studio" in st.query_params: del st.query_params["studio"]
+        if "char" in st.query_params: del st.query_params["char"]
         st.query_params["q"] = new_search
         st.session_state.prev_q = new_search
         st.session_state.page = 1
@@ -1840,14 +2041,24 @@ with st.sidebar:
     if new_va_search != search_va:
         if "q" in st.query_params: del st.query_params["q"]
         if "studio" in st.query_params: del st.query_params["studio"]
+        if "char" in st.query_params: del st.query_params["char"]
         st.query_params["va"] = new_va_search
         st.session_state.prev_va = new_va_search
+        st.session_state.page = 1
+        st.rerun()
+
+    if new_char_search != search_char:
+        for param in ["q", "va", "studio"]:
+            if param in st.query_params: del st.query_params[param]
+        st.query_params["char"] = new_char_search
+        st.session_state.prev_char = new_char_search
         st.session_state.page = 1
         st.rerun()
 
     if new_studio_search != search_studio:
         if "q" in st.query_params: del st.query_params["q"]
         if "va" in st.query_params: del st.query_params["va"]
+        if "char" in st.query_params: del st.query_params["char"]
         st.query_params["studio"] = new_studio_search
         st.session_state.prev_studio = new_studio_search
         st.session_state.page = 1
@@ -1991,7 +2202,7 @@ else:
         st.session_state.sort_by = "인기도순"
 
 current_filters = {
-    "q": new_search, "va": new_va_search, "studio": new_studio_search, "y": s_year, "s": s_season, 
+    "q": new_search, "va": new_va_search, "char": new_char_search, "studio": new_studio_search, "y": s_year, "s": s_season, 
     "g": str(s_genres), "eg": str(s_ex_genres),
     "only_w": only_w, "only_wish": only_wish, "only_not_w": only_not_w, "adult": s_adult, "rating": s_rating,
     "sort": st.session_state.sort_by
@@ -2007,7 +2218,7 @@ if st.session_state.last_filters != current_filters:
     st.session_state.random_media = None
 
 # 데이터 로드 (일반 애니 목록 조회 시)
-if not new_va_search and not new_studio_search and st.session_state.has_next and (not st.session_state.all_media or len(st.session_state.all_media) < st.session_state.page * 24):
+if not new_va_search and not new_char_search and not new_studio_search and st.session_state.has_next and (not st.session_state.all_media or len(st.session_state.all_media) < st.session_state.page * 24):
     target_ids = None
     exclude_ids = None
     
@@ -2211,6 +2422,46 @@ if new_va_search:
                     "roles": group_roles
                 })
 
+# --- 캐릭터 검색 결과 처리: 캐릭터별 작품 분리 및 정렬 ---
+filtered_character_groups = []
+if new_char_search:
+    with st.spinner(f"'{new_char_search}' 캐릭터의 출연 작품을 불러오는 중..."):
+        raw_character_groups = fetch_character_groups(new_char_search)
+        current_watched = st.session_state.watched_list or {}
+        sort_choice = st.session_state.sort_by
+
+        for group in raw_character_groups:
+            group_roles = []
+            for item in group['roles']:
+                if not s_adult and item.get('isAdult'): continue
+                if s_year is not None and item.get('seasonYear') != s_year: continue
+                if s_season is not None and item.get('season') != s_season: continue
+                if s_genres and not all(g in item.get('genres', []) for g in s_genres): continue
+                if s_ex_genres and any(eg in item.get('genres', []) for eg in s_ex_genres): continue
+                if st.session_state.logged_in:
+                    m_id = item['anime_id']
+                    is_w = m_id in current_watched
+                    w_status = current_watched.get(m_id, {}).get('status', 'watched') if is_w else None
+                    if only_w and (not is_w or w_status != 'watched'): continue
+                    if only_wish and (not is_w or w_status != 'wish'): continue
+                    if only_not_w and is_w: continue
+                group_roles.append(item)
+
+            if sort_choice == "인기도순":
+                group_roles.sort(key=lambda x: x.get('popularity', 0), reverse=True)
+            elif sort_choice == "평점순":
+                group_roles.sort(key=lambda x: x.get('averageScore', 0) or 0, reverse=True)
+            elif sort_choice == "방영일순":
+                group_roles.sort(key=lambda x: (x.get('startDate', {}).get('year') or 0, x.get('startDate', {}).get('month') or 0, x.get('startDate', {}).get('day') or 0), reverse=True)
+            elif sort_choice == "내 평점순":
+                group_roles.sort(key=lambda x: (current_watched.get(x['anime_id'], {}).get('rating', 0), current_watched.get(x['anime_id'], {}).get('count', 1)), reverse=True)
+            elif sort_choice == "시청 순서순":
+                group_roles.sort(key=lambda x: current_watched.get(x['anime_id'], {}).get('at') or datetime.min, reverse=True)
+
+            if group_roles:
+                group['roles'] = group_roles
+                filtered_character_groups.append(group)
+
 # --- 제작사 전용 일괄 로드, 필터링 및 정렬 로직 ---
 filtered_studio_media = []
 if new_studio_search:
@@ -2271,6 +2522,8 @@ if new_studio_search:
 anime_list = st.session_state.all_media
 if new_va_search:
     total_loaded = sum(len(g['roles']) for g in filtered_va_groups)
+elif new_char_search:
+    total_loaded = sum(len(g['roles']) for g in filtered_character_groups)
 elif new_studio_search:
     total_loaded = len(filtered_studio_media)
 else:
@@ -2282,6 +2535,8 @@ with h_col1:
         st.title(f"🎲 랜덤 추천 결과 ({total_loaded}개)", anchor=False)
     elif new_va_search:
         st.title(f"🎙️ 성우 '{new_va_search}' 검색 결과 ({len(filtered_va_groups)}명 / 총 {total_loaded}개)", anchor=False)
+    elif new_char_search:
+        st.title(f"👤 캐릭터 '{new_char_search}' 검색 결과 ({len(filtered_character_groups)}명 / 총 {total_loaded}개)", anchor=False)
     elif new_studio_search:
         st.title(f"🏢 '{new_studio_search}' 제작 작품 ({total_loaded}개)", anchor=False)
     elif new_search:
@@ -2344,6 +2599,44 @@ if new_va_search:
                         """, unsafe_allow_html=True)
                         
                         if st.button("작품 검색", key=f"btn_va_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
+                            st.query_params.clear()
+                            st.query_params["q"] = item['anime_title']
+                            st.session_state.all_media = []
+                            st.session_state.page = 1
+                            st.rerun()
+                st.write("")
+            st.write("---")
+
+# --- 캐릭터 검색 결과 렌더링 ---
+elif new_char_search:
+    if not filtered_character_groups:
+        st.info("조건에 맞는 캐릭터의 출연 작품 정보가 없습니다.")
+    else:
+        for g_idx, group in enumerate(filtered_character_groups):
+            avatar_html = f'<img src="{group["character_image"]}" class="va-section-avatar" />' if group.get("character_image") else ''
+            native_info = f"({group['name_native']})" if group.get('name_native') else ""
+            st.markdown(f"""
+            <div class="va-section-header">
+                {avatar_html}
+                <div>
+                    <div class="va-section-name">👤 {group['name_full']} {native_info}</div>
+                    <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+            roles = group['roles']
+            for i in range(0, len(roles), 6):
+                cols = st.columns(6)
+                for j, item in enumerate(roles[i:i+6]):
+                    with cols[j]:
+                        st.markdown(f"""
+                        <div class="va-role-card">
+                            <img src="{item['anime_cover']}" class="va-char-bg" title="{item['anime_title']}" />
+                        </div>
+                        <div class="va-role-title" title="{item['char_name']}">{item['char_name']}</div>
+                        <div class="va-char-title" title="{item['anime_title']}">{item['anime_title']}</div>
+                        """, unsafe_allow_html=True)
+                        if st.button("작품 검색", key=f"btn_character_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
                             st.query_params.clear()
                             st.query_params["q"] = item['anime_title']
                             st.session_state.all_media = []

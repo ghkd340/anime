@@ -356,7 +356,6 @@ KO_GENRE_MAP = {
 }
 
 DEFAULT_PLATFORMS = {
-    "LinkKF": "https://linkkf.live/?s={query}",
     "라프텔 (Laftel)": "https://laftel.net/search?keyword={query}",
     "웨이브 (Wavve)": "https://www.wavve.com/search?searchWord={query}",
     "왓챠 (Watcha)": "https://watcha.com/search?query={query}",
@@ -1035,7 +1034,7 @@ if 'genre_filter' not in st.session_state: st.session_state.genre_filter = []
 if 'genre_to_add' not in st.session_state: st.session_state.genre_to_add = None
 if 'studio_filter' not in st.session_state: st.session_state.studio_filter = ""
 if 'time_unit' not in st.session_state: st.session_state.time_unit = "시간"
-if 'selected_platforms' not in st.session_state: st.session_state.selected_platforms = ["AniLife", "LinkKF"]
+if 'selected_platforms' not in st.session_state: st.session_state.selected_platforms = ["유튜브 (PV/OST)", "구글 검색"]
 if 'custom_platforms' not in st.session_state: st.session_state.custom_platforms = {}
 
 if st.session_state.genre_to_add:

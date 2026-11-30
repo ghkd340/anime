@@ -1300,8 +1300,10 @@ def show_anime_modal_dialog(anime):
             elif is_w and (status == "wish" or status == "dropped"):
                 status_kr = "보관(볼 작품)" if status == "wish" else "하차 작품"
                 st.markdown(f"##### 📌 현재 상태: {status_kr}")
-                u_score = st.slider("내 평점", 0.0, 5.0, 5.0, 0.1, format="%.1f", key=f"dlg_score_wish_to_w_{a_id}_{ac}")
-                u_count = st.number_input("시청 횟수 / 마지막 화수", min_value=1, value=1, step=1, key=f"dlg_count_wish_to_w_{a_id}_{ac}")
+                init_count = max(0, int(w_data.get("count", 0)))
+                init_score = round(float(w_data.get("rating", 0.0)), 1)
+                u_score = st.slider("내 평점", 0.0, 5.0, init_score, 0.1, format="%.1f", key=f"dlg_score_wish_to_w_{a_id}_{ac}")
+                u_count = st.number_input("시청 횟수 / 마지막 화수", min_value=0, value=init_count, step=1, key=f"dlg_count_wish_to_w_{a_id}_{ac}")
                 u_comment = st.text_area("코멘트", value=w_data.get("comment", ""), placeholder="짧은 감상평을 남겨주세요", key=f"dlg_comm_wish_to_w_{a_id}_{ac}")
                 
                 if st.button("시청 완료로 기록", key=f"dlg_btn_wish_to_w_{a_id}_{ac}", use_container_width=True, type="primary"):
@@ -1315,8 +1317,8 @@ def show_anime_modal_dialog(anime):
                 with bu1:
                     if status == "wish":
                         if st.button("하차로 변경", key=f"dlg_btn_wish_to_drop_{a_id}_{ac}", use_container_width=True):
-                            st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "dropped"}
-                            update_db(a_id, "add", 0.0, u_comment, u_count, status="dropped")
+                            st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": u_count, "status": "dropped"}
+                            update_db(a_id, "add", u_score, u_comment, u_count, status="dropped")
                             st.session_state.action_cnt += 1
                             st.rerun()
                     elif status == "dropped":
@@ -1327,9 +1329,14 @@ def show_anime_modal_dialog(anime):
                             st.rerun()
                 
                 with bu2:
-                    if st.button("코멘트 업데이트", key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
-                        st.session_state.watched_list[a_id]["comment"] = u_comment
-                        update_db(a_id, "add", 0.0, u_comment, w_data.get("count", 0), status=status)
+                    if st.button("기록 업데이트", key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
+                        st.session_state.watched_list[a_id] = {
+                            "rating": u_score,
+                            "comment": u_comment,
+                            "count": u_count,
+                            "status": status,
+                        }
+                        update_db(a_id, "add", u_score, u_comment, u_count, status=status)
                         st.session_state.action_cnt += 1
                         st.rerun()
 

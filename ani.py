@@ -1036,6 +1036,7 @@ if 'studio_filter' not in st.session_state: st.session_state.studio_filter = ""
 if 'time_unit' not in st.session_state: st.session_state.time_unit = "시간"
 if 'selected_platforms' not in st.session_state: st.session_state.selected_platforms = ["유튜브 (PV/OST)", "구글 검색"]
 if 'custom_platforms' not in st.session_state: st.session_state.custom_platforms = {}
+if 'pending_title_search' not in st.session_state: st.session_state.pending_title_search = None
 
 if st.session_state.genre_to_add:
     new_g = st.session_state.genre_to_add
@@ -1433,10 +1434,7 @@ def show_anime_modal_dialog(anime):
             st.link_button("🌐 AniList 페이지 바로가기", anime['siteUrl'], use_container_width=True)
         with c_link2:
             if st.button("🔍 이 작품 제목으로 검색하기", key=f"dlg_btn_search_{a_id}", use_container_width=True, type="primary"):
-                st.query_params.clear()
-                st.query_params["q"] = title
-                st.session_state.all_media = []
-                st.session_state.page = 1
+                st.session_state.pending_title_search = title
                 st.rerun()
 
     # 3. 성우 / 캐릭터 탭
@@ -1881,6 +1879,22 @@ with st.sidebar:
 
     st.divider()
     st.header("🔍 검색 및 필터")
+
+    if st.session_state.pending_title_search is not None:
+        picked_title = st.session_state.pending_title_search
+        st.session_state.pending_title_search = None
+        for p in ["va", "char", "studio"]:
+            if p in st.query_params:
+                del st.query_params[p]
+        st.query_params["q"] = picked_title
+        st.session_state.search_type_select = "제목"
+        st.session_state.unified_search_input = picked_title
+        st.session_state.prev_unified_search = ("제목", picked_title)
+        st.session_state.all_media = []
+        st.session_state.page = 1
+        st.session_state.api_page = 1
+        st.session_state.has_next = True
+        st.session_state.is_random_mode = False
 
     def reset_all_filters():
         # 1. URL 파라미터 삭제 (성인물 포함 'adult'는 제외)
@@ -2652,11 +2666,8 @@ if new_va_search:
                         <div class="va-char-title" title="{item['anime_title']}">{item['anime_title']}</div>
                         """, unsafe_allow_html=True)
                         
-                        if st.button("작품 검색", key=f"btn_va_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
-                            st.query_params.clear()
-                            st.query_params["q"] = item['anime_title']
-                            st.session_state.all_media = []
-                            st.session_state.page = 1
+                        if st.button("작품 검색", key=f"btn_character_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
+                            st.session_state.pending_title_search = item['anime_title']
                             st.rerun()
                 st.write("")
             st.write("---")
@@ -2707,11 +2718,8 @@ elif new_char_search:
                         <div class="va-role-title" title="{item['char_name']}">{item['char_name']}</div>
                         <div class="va-char-title" title="{item['anime_title']}">{item['anime_title']}</div>
                         """, unsafe_allow_html=True)
-                        if st.button("작품 검색", key=f"btn_character_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
-                            st.query_params.clear()
-                            st.query_params["q"] = item['anime_title']
-                            st.session_state.all_media = []
-                            st.session_state.page = 1
+                        if st.button("작품 검색", key=f"btn_va_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
+                            st.session_state.pending_title_search = item['anime_title']
                             st.rerun()
                 st.write("")
             st.write("---")

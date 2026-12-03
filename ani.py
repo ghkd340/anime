@@ -1291,7 +1291,9 @@ def show_anime_modal_dialog(anime):
             if is_w and status == "watched":
                 st.markdown("##### ✍️ 시청 기록 수정")
                 u_score = st.slider("내 평점", 0.0, 5.0, round(float(w_data.get("rating", 5.0)), 1), 0.1, format="%.1f", key=f"dlg_score_edit_{a_id}_{ac}")
-                u_count = st.number_input("시청 횟수", min_value=1, value=int(w_data.get("count", 1)), step=1, key=f"dlg_count_edit_{a_id}_{ac}")
+                raw_count = w_data.get("count", 1)
+                safe_count = max(1, int(raw_count) if raw_count is not None else 1)
+                u_count = st.number_input("시청 횟수", min_value=1, value=safe_count, step=1, key=f"dlg_count_edit_{a_id}_{ac}")
                 u_comment = st.text_area("코멘트", value=w_data.get("comment", ""), placeholder="짧은 감상평을 남겨주세요", key=f"dlg_comm_edit_{a_id}_{ac}")
                 
                 if st.button("업데이트", key=f"dlg_btn_update_{a_id}_{ac}", use_container_width=True, type="primary"):
@@ -1318,9 +1320,10 @@ def show_anime_modal_dialog(anime):
                 u_comment = st.text_area("코멘트", value=w_data.get("comment", ""), placeholder="짧은 감상평을 남겨주세요", key=f"dlg_comm_wish_to_w_{a_id}_{ac}")
                 
                 if st.button("시청 완료로 기록", key=f"dlg_btn_wish_to_w_{a_id}_{ac}", use_container_width=True, type="primary"):
+                    final_watch_count = max(1, int(u_count))
                     if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                    st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": u_count, "status": "watched"}
-                    update_db(a_id, "add", u_score, u_comment, u_count, status="watched")
+                    st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": final_watch_count, "status": "watched"}
+                    update_db(a_id, "add", u_score, u_comment, final_watch_count, status="watched")
                     st.session_state.action_cnt += 1
                     st.rerun()
                 

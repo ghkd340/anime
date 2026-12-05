@@ -1338,9 +1338,9 @@ def show_anime_modal_dialog(anime):
                     elif status == "dropped":
                         if st.button("보관으로 변경", key=f"dlg_btn_drop_to_wish_{a_id}_{ac}", use_container_width=True):
                             st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "wish"}
-                        update_db(a_id, "add", 0.0, u_comment, u_count, status="wish")
-                        st.session_state.action_cnt += 1
-                        st.rerun()
+                            update_db(a_id, "add", 0.0, u_comment, u_count, status="wish")
+                            st.session_state.action_cnt += 1
+                            st.rerun()
                 
                 with bu2:
                     btn_update_label = "기록 업데이트" if status == "wish" else "코멘트 업데이트"

@@ -2318,9 +2318,24 @@ if not new_va_search and not new_char_search and not new_studio_search and st.se
 
     elif only_wish:
         target_ids = [aid for aid, info in current_watched.items() if info.get('status') == 'wish']
-        target_ids.sort(key=lambda aid: current_watched[aid].get('at') or datetime.min, reverse=True)
+
+        def get_wish_sort_key(aid):
+            val = current_watched[aid].get('at')
+            if val is None:
+                return datetime.min
+            if isinstance(val, str):
+                try:
+                    dt = datetime.fromisoformat(val.replace('Z', '+00:00'))
+                    return dt.replace(tzinfo=None) if dt.tzinfo else dt
+                except Exception:
+                    return datetime.min
+            if hasattr(val, 'tzinfo') and val.tzinfo is not None:
+                return val.replace(tzinfo=None)
+            return val
+
+        target_ids.sort(key=get_wish_sort_key, reverse=True)
         if not target_ids: target_ids = [0]
-    
+
     if only_not_w:
         exclude_ids = list(current_watched.keys())
         if exclude_ids:

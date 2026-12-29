@@ -3635,11 +3635,30 @@ st.components.v1.html(
             targetWin = window.parent;
         }}
 
+        function getCleanBasePath(win) {{
+            const p = win.location.pathname || "/";
+            if (p === "/~/+/" || p.startsWith("/~/+/")) {{
+                return "/";
+            }}
+            return p;
+        }}
+
         if (!targetWin.__animePopListenerAttached) {{
             targetWin.__animePopListenerAttached = true;
-            targetWin.addEventListener('popstate', () => {{
+            targetWin.addEventListener('popstate', (e) => {{
                 targetWin.__animeFromPopstate = true;
-                targetWin.location.href = targetWin.location.href;
+                const basePath = getCleanBasePath(targetWin);
+                const stateSearch = (e.state && typeof e.state.animeSearch === "string")
+                    ? e.state.animeSearch
+                    : null;
+                const currSearch = targetWin.location.search || "";
+                const destSearch = (stateSearch !== null) ? stateSearch : currSearch;
+                if (currSearch !== destSearch) {{
+                    // 현재 위치의 URL만 맞춰 교체하면 앞으로 가기 스택이 유지됨
+                    targetWin.location.replace(basePath + destSearch);
+                }} else {{
+                    targetWin.location.reload();
+                }}
             }});
         }}
 
@@ -3651,7 +3670,8 @@ st.components.v1.html(
             targetWin.__animeLastPushedSearch = serverSearch;
         }} else if (serverSearch !== targetWin.__animeLastPushedSearch) {{
             targetWin.__animeLastPushedSearch = serverSearch;
-            const nextUrl = targetWin.location.pathname + serverSearch;
+            const basePath = getCleanBasePath(targetWin);
+            const nextUrl = basePath + serverSearch;
             try {{
                 targetWin.history.pushState({{ animeSearch: serverSearch }}, "", nextUrl);
             }} catch (e) {{}}

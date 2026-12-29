@@ -932,12 +932,13 @@ def get_watched_metadata(ids, p_bar_container=None):
                         st.session_state.metadata_storage.update(res)
                         with global_lock:
                             global_data.update(res)
+                except Exception:
+                    pass
+                finally:
                     completed += 1
                     if p_bar_container:
                         progress = completed / total_chunks
                         p_bar_container.progress(progress, f"분석 중... ({completed}/{total_chunks})")
-                except Exception:
-                    pass
 
     return {i: st.session_state.metadata_storage[i] for i in clean_ids if i in st.session_state.metadata_storage}
 
@@ -2505,6 +2506,7 @@ with st.sidebar:
         st.session_state.watch_filter = "전체"
         st.session_state.adult_filter = False
         st.session_state.sort_by = "인기도순"
+        st.session_state.sort_selector = "인기도순"
 
         st.session_state.all_media = []
         st.session_state.page = 1
@@ -2694,10 +2696,11 @@ with st.sidebar:
     only_wish = s_watch == "볼 작품만"
     only_not_w = s_watch == "안 본 작품만"
 
-    if s_watch != "전체" and st.query_params.get("watch") != s_watch:
-        st.query_params["watch"] = s_watch
-    elif s_watch == "전체" and "watch" in st.query_params:
-        del st.query_params["watch"]
+    if st.session_state.logged_in:
+        if s_watch != "전체" and st.query_params.get("watch") != s_watch:
+            st.query_params["watch"] = s_watch
+        elif s_watch == "전체" and "watch" in st.query_params:
+            del st.query_params["watch"]
 
     # on_click 콜백이 실행되면 Streamlit이 자동으로 rerun하므로 중복 st.rerun() 제거
     st.button("🔄 전체 필터 초기화", use_container_width=True, on_click=reset_all_filters)
@@ -2939,7 +2942,12 @@ if (
         ):
             attempts += 1
             fetch_size = 50 if (only_w or only_not_w) else 24
-            api_ids = None if (only_w and has_active_filters) else target_ids
+            use_local_target_filter = (
+                (only_w and has_active_filters)
+                or (target_ids is not None and len(target_ids) > 500)
+            )
+            api_ids = None if use_local_target_filter else target_ids
+            target_id_set = set(target_ids) if (use_local_target_filter and target_ids is not None) else None
 
             data = fetch_anime(
                 st.session_state.api_page,
@@ -2965,6 +2973,8 @@ if (
                         and current_watched[m["id"]].get("status", "watched") == "watched"
                         and current_watched[m["id"]].get("rating", 0) >= s_rating
                     ]
+                elif target_id_set is not None:
+                    new_items = [m for m in new_items if m["id"] in target_id_set]
                 elif only_not_w:
                     new_items = [m for m in new_items if m["id"] not in current_watched]
 
@@ -3313,6 +3323,7 @@ with h_col2:
         if current_sort not in available_sorts:
             current_sort = available_sorts[0]
             st.session_state.sort_by = current_sort
+            st.session_state.sort_selector = current_sort
 
         def on_sort_change():
             chosen = st.session_state.sort_selector

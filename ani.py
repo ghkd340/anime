@@ -2568,9 +2568,11 @@ with st.sidebar:
         active_query = search_q
 
     if "prev_unified_search" not in st.session_state:
+        # 새로고침 시 URL 쿼리 파라미터(q/va/char/studio)를 입력 위젯에 즉시 복원
+        st.session_state.unified_search_input = active_query
+        st.session_state.search_type_select = active_type
         st.session_state.prev_unified_search = (active_type, active_query)
-
-    if (active_type, active_query) != st.session_state.prev_unified_search:
+    elif (active_type, active_query) != st.session_state.prev_unified_search:
         st.session_state.unified_search_input = active_query
         st.session_state.search_type_select = active_type
         st.session_state.prev_unified_search = (active_type, active_query)
@@ -2802,7 +2804,7 @@ sort_map = {"인기도순": "POPULARITY_DESC", "평점순": "SCORE_DESC", "방�
 if st.session_state.logged_in and only_w:
     sort_map["내 평점순"] = "MY_SCORE_DESC"
     sort_map["시청 순서순"] = "WATCH_AT_DESC"
-else:
+elif st.session_state.logged_in or st.query_params.get("watch") != "본 작품만":
     if st.session_state.sort_by in ["내 평점순", "시청 순서순"]:
         st.session_state.sort_by = "인기도순"
 
@@ -3384,8 +3386,9 @@ with h_col2:
         current_sort = st.session_state.sort_by
         if current_sort not in available_sorts:
             current_sort = available_sorts[0]
-            st.session_state.sort_by = current_sort
-            st.session_state.sort_selector = current_sort
+            if st.session_state.logged_in or st.query_params.get("watch") != "본 작품만":
+                st.session_state.sort_by = current_sort
+                st.session_state.sort_selector = current_sort
 
         def on_sort_change():
             chosen = st.session_state.sort_selector

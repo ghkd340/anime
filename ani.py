@@ -2645,40 +2645,59 @@ with st.sidebar:
                 observer.observe(window.parent.document.body, { childList: true, subtree: true });
             }
 
-            if (!window.parent.__animeHistoryPatched) {
-                window.parent.__animeHistoryPatched = true;
-                const parentWin = window.parent;
-                const origReplaceState = parentWin.history.replaceState.bind(parentWin.history);
-                parentWin.__animeLastSearch = parentWin.location.search || "";
+            function normalizeSearch(searchStr) {
+                if (!searchStr) return "";
+                const params = new URLSearchParams(searchStr);
+                const sorted = new URLSearchParams();
+                Array.from(params.keys()).sort().forEach(k => {
+                    params.getAll(k).forEach(v => sorted.append(k, v));
+                });
+                const res = sorted.toString();
+                return res ? "?" + res : "";
+            }
 
-                parentWin.history.replaceState = function(state, title, url) {
-                    const prevSearch = parentWin.location.search || "";
-                    let nextSearch = prevSearch;
+            // Streamlit Cloud의 ~/+/ 중첩 iframe 환경에서도 실제 브라우저 탭(window.top) 히스토리를 제어
+            let targetWin = window.parent;
+            try {
+                if (window.top && window.top.location && window.top.location.href) {
+                    targetWin = window.top;
+                }
+            } catch (e) {
+                targetWin = window.parent;
+            }
+
+            if (!targetWin.__animeHistoryPatched) {
+                targetWin.__animeHistoryPatched = true;
+                const origReplaceState = targetWin.history.replaceState.bind(targetWin.history);
+                targetWin.__animeLastSearch = normalizeSearch(targetWin.location.search || "");
+
+                targetWin.history.replaceState = function(state, title, url) {
+                    const prevNorm = normalizeSearch(targetWin.location.search || "");
+                    let nextNorm = prevNorm;
                     if (url !== undefined && url !== null) {
                         try {
-                            const nextUrl = new URL(url, parentWin.location.href);
-                            nextSearch = nextUrl.search || "";
+                            const nextUrl = new URL(url, targetWin.location.href);
+                            nextNorm = normalizeSearch(nextUrl.search || "");
                         } catch (e) {
                             return origReplaceState(state, title, url);
                         }
                     }
 
-                    // 검색·필터·정렬 쿼리 변경은 replaceState 대신 pushState로 기록해 뒤로/앞으로 가기 지원
-                    const isFilterChange = nextSearch !== prevSearch;
-                    if (isFilterChange && !hasAuthParam(prevSearch) && !hasAuthParam(nextSearch)) {
-                        parentWin.__animeLastSearch = nextSearch;
-                        return parentWin.history.pushState(state, title, url);
+                    const isFilterChange = nextNorm !== prevNorm;
+                    if (isFilterChange && !hasAuthParam(prevNorm) && !hasAuthParam(nextNorm)) {
+                        targetWin.__animeLastSearch = nextNorm;
+                        return targetWin.history.pushState(state, title, url);
                     }
 
-                    parentWin.__animeLastSearch = nextSearch;
+                    targetWin.__animeLastSearch = nextNorm;
                     return origReplaceState(state, title, url);
                 };
 
-                parentWin.addEventListener('popstate', () => {
-                    const currSearch = parentWin.location.search || "";
-                    if (currSearch !== parentWin.__animeLastSearch) {
-                        parentWin.__animeLastSearch = currSearch;
-                        parentWin.location.reload();
+                targetWin.addEventListener('popstate', () => {
+                    const currNorm = normalizeSearch(targetWin.location.search || "");
+                    if (currNorm !== targetWin.__animeLastSearch) {
+                        targetWin.__animeLastSearch = currNorm;
+                        targetWin.location.href = targetWin.location.href;
                     }
                 });
             }

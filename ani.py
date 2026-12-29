@@ -2595,116 +2595,7 @@ with st.sidebar:
         label_visibility="collapsed",
     )
 
-    st.components.v1.html(
-        """
-        <script>
-            function setupInputs() {
-                const doc = window.parent.document;
-                const inputs = doc.querySelectorAll('input');
-                const searchPlaceholders = ["영문 또는 일문 제목", "성우 이름 (영문/일문)", "캐릭터 이름 (영문/일문)", "예: MAPPA, Kyoto Animation", "검색어 입력"];
 
-                inputs.forEach(input => {
-                    if (input.dataset.animeBound === "true") return;
-
-                    if (searchPlaceholders.includes(input.placeholder)) {
-                        input.dataset.animeBound = "true";
-                        input.type = "search";
-                        input.setAttribute("enterkeyhint", "search");
-                        input.addEventListener("keydown", (e) => {
-                            if (e.key === "Enter") input.blur();
-                        });
-                        return;
-                    }
-
-                    const container = input.closest('div[data-testid="stSelectbox"], div[data-testid="stMultiSelect"]');
-                    if (container) {
-                        const label = container.querySelector('label');
-                        const labelText = label ? label.textContent.trim() : "";
-                        const targetLabels = ["검색 대상", "년도", "분기", "포함 장르", "제외 장르", "시청 여부", "시간 단위", "정렬 방식", "표시할 플랫폼 선택"];
-
-                        if (targetLabels.includes(labelText)) {
-                            input.dataset.animeBound = "true";
-                            input.setAttribute('inputmode', 'none');
-                            input.setAttribute('readonly', 'true');
-                            input.style.cursor = 'pointer';
-                        }
-                    }
-                });
-            }
-
-            function hasAuthParam(searchStr) {
-                if (!searchStr) return false;
-                const params = new URLSearchParams(searchStr);
-                return ["code", "state", "scope", "authuser", "prompt", "iss", "logout"].some(k => params.has(k));
-            }
-
-            if (!window.parent.__animeInputObserverAttached) {
-                window.parent.__animeInputObserverAttached = true;
-                setupInputs();
-                const observer = new MutationObserver(() => setupInputs());
-                observer.observe(window.parent.document.body, { childList: true, subtree: true });
-            }
-
-            function normalizeSearch(searchStr) {
-                if (!searchStr) return "";
-                const params = new URLSearchParams(searchStr);
-                const sorted = new URLSearchParams();
-                Array.from(params.keys()).sort().forEach(k => {
-                    params.getAll(k).forEach(v => sorted.append(k, v));
-                });
-                const res = sorted.toString();
-                return res ? "?" + res : "";
-            }
-
-            // Streamlit Cloud의 ~/+/ 중첩 iframe 환경에서도 실제 브라우저 탭(window.top) 히스토리를 제어
-            let targetWin = window.parent;
-            try {
-                if (window.top && window.top.location && window.top.location.href) {
-                    targetWin = window.top;
-                }
-            } catch (e) {
-                targetWin = window.parent;
-            }
-
-            if (!targetWin.__animeHistoryPatched) {
-                targetWin.__animeHistoryPatched = true;
-                const origReplaceState = targetWin.history.replaceState.bind(targetWin.history);
-                targetWin.__animeLastSearch = normalizeSearch(targetWin.location.search || "");
-
-                targetWin.history.replaceState = function(state, title, url) {
-                    const prevNorm = normalizeSearch(targetWin.location.search || "");
-                    let nextNorm = prevNorm;
-                    if (url !== undefined && url !== null) {
-                        try {
-                            const nextUrl = new URL(url, targetWin.location.href);
-                            nextNorm = normalizeSearch(nextUrl.search || "");
-                        } catch (e) {
-                            return origReplaceState(state, title, url);
-                        }
-                    }
-
-                    const isFilterChange = nextNorm !== prevNorm;
-                    if (isFilterChange && !hasAuthParam(prevNorm) && !hasAuthParam(nextNorm)) {
-                        targetWin.__animeLastSearch = nextNorm;
-                        return targetWin.history.pushState(state, title, url);
-                    }
-
-                    targetWin.__animeLastSearch = nextNorm;
-                    return origReplaceState(state, title, url);
-                };
-
-                targetWin.addEventListener('popstate', () => {
-                    const currNorm = normalizeSearch(targetWin.location.search || "");
-                    if (currNorm !== targetWin.__animeLastSearch) {
-                        targetWin.__animeLastSearch = currNorm;
-                        targetWin.location.href = targetWin.location.href;
-                    }
-                });
-            }
-        </script>
-    """,
-        height=0,
-    )
 
     if (selected_type, typed_query) != (active_type, active_query):
         for p in ["q", "va", "char", "studio"]:
@@ -3678,3 +3569,94 @@ else:
                     st.rerun()
             else:
                 st.info("모든 작품을 불러왔습니다.")
+
+# --- 모든 필터·정렬 쿼리 파라미터 확정 후 브라우저 히스토리 동기화 ---
+_auth_qp_keys = {"code", "state", "scope", "authuser", "prompt", "iss", "logout"}
+_clean_qp = {
+    k: st.query_params[k]
+    for k in sorted(st.query_params.keys())
+    if k not in _auth_qp_keys and st.query_params[k]
+}
+_curr_search = f"?{urllib.parse.urlencode(_clean_qp)}" if _clean_qp else ""
+_curr_search_js = json.dumps(_curr_search)
+
+st.components.v1.html(
+    f"""
+    <script>
+        function setupInputs() {{
+            const doc = window.parent.document;
+            const inputs = doc.querySelectorAll('input');
+            const searchPlaceholders = ["영문 또는 일문 제목", "성우 이름 (영문/일문)", "캐릭터 이름 (영문/일문)", "예: MAPPA, Kyoto Animation", "검색어 입력"];
+
+            inputs.forEach(input => {{
+                if (input.dataset.animeBound === "true") return;
+
+                if (searchPlaceholders.includes(input.placeholder)) {{
+                    input.dataset.animeBound = "true";
+                    input.type = "search";
+                    input.setAttribute("enterkeyhint", "search");
+                    input.addEventListener("keydown", (e) => {{
+                        if (e.key === "Enter") input.blur();
+                    }});
+                    return;
+                }}
+
+                const container = input.closest('div[data-testid="stSelectbox"], div[data-testid="stMultiSelect"]');
+                if (container) {{
+                    const label = container.querySelector('label');
+                    const labelText = label ? label.textContent.trim() : "";
+                    const targetLabels = ["검색 대상", "년도", "분기", "포함 장르", "제외 장르", "시청 여부", "시간 단위", "정렬 방식", "표시할 플랫폼 선택"];
+
+                    if (targetLabels.includes(labelText)) {{
+                        input.dataset.animeBound = "true";
+                        input.setAttribute('inputmode', 'none');
+                        input.setAttribute('readonly', 'true');
+                        input.style.cursor = 'pointer';
+                    }}
+                }}
+            }});
+        }}
+
+        if (!window.parent.__animeInputObserverAttached) {{
+            window.parent.__animeInputObserverAttached = true;
+            setupInputs();
+            const observer = new MutationObserver(() => setupInputs());
+            observer.observe(window.parent.document.body, {{ childList: true, subtree: true }});
+        }}
+
+        // Streamlit Cloud가 postMessage로 URL을 교체하는 환경에서도 확실히 히스토리를 쌓기 위해
+        // 파이썬에서 전달한 현재 쿼리 문자열 기준으로 직접 pushState 호출
+        let targetWin = window.parent;
+        try {{
+            if (window.top && window.top.location && window.top.location.href) {{
+                targetWin = window.top;
+            }}
+        }} catch (e) {{
+            targetWin = window.parent;
+        }}
+
+        if (!targetWin.__animePopListenerAttached) {{
+            targetWin.__animePopListenerAttached = true;
+            targetWin.addEventListener('popstate', () => {{
+                targetWin.__animeFromPopstate = true;
+                targetWin.location.href = targetWin.location.href;
+            }});
+        }}
+
+        const serverSearch = {_curr_search_js};
+        if (targetWin.__animeLastPushedSearch === undefined) {{
+            targetWin.__animeLastPushedSearch = serverSearch;
+        }} else if (targetWin.__animeFromPopstate) {{
+            targetWin.__animeFromPopstate = false;
+            targetWin.__animeLastPushedSearch = serverSearch;
+        }} else if (serverSearch !== targetWin.__animeLastPushedSearch) {{
+            targetWin.__animeLastPushedSearch = serverSearch;
+            const nextUrl = targetWin.location.pathname + serverSearch;
+            try {{
+                targetWin.history.pushState({{ animeSearch: serverSearch }}, "", nextUrl);
+            }} catch (e) {{}}
+        }}
+    </script>
+""",
+    height=0,
+)

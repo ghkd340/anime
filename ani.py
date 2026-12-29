@@ -2632,12 +2632,55 @@ with st.sidebar:
                 });
             }
 
+            function hasAuthParam(searchStr) {
+                if (!searchStr) return false;
+                const params = new URLSearchParams(searchStr);
+                return ["code", "state", "scope", "authuser", "prompt", "iss", "logout"].some(k => params.has(k));
+            }
+
             if (!window.parent.__animeInputObserverAttached) {
                 window.parent.__animeInputObserverAttached = true;
                 setupInputs();
                 const observer = new MutationObserver(() => setupInputs());
                 observer.observe(window.parent.document.body, { childList: true, subtree: true });
-                window.parent.addEventListener('popstate', () => window.parent.location.reload());
+            }
+
+            if (!window.parent.__animeHistoryPatched) {
+                window.parent.__animeHistoryPatched = true;
+                const parentWin = window.parent;
+                const origReplaceState = parentWin.history.replaceState.bind(parentWin.history);
+                parentWin.__animeLastSearch = parentWin.location.search || "";
+
+                parentWin.history.replaceState = function(state, title, url) {
+                    const prevSearch = parentWin.location.search || "";
+                    let nextSearch = prevSearch;
+                    if (url !== undefined && url !== null) {
+                        try {
+                            const nextUrl = new URL(url, parentWin.location.href);
+                            nextSearch = nextUrl.search || "";
+                        } catch (e) {
+                            return origReplaceState(state, title, url);
+                        }
+                    }
+
+                    // 검색·필터·정렬 쿼리 변경은 replaceState 대신 pushState로 기록해 뒤로/앞으로 가기 지원
+                    const isFilterChange = nextSearch !== prevSearch;
+                    if (isFilterChange && !hasAuthParam(prevSearch) && !hasAuthParam(nextSearch)) {
+                        parentWin.__animeLastSearch = nextSearch;
+                        return parentWin.history.pushState(state, title, url);
+                    }
+
+                    parentWin.__animeLastSearch = nextSearch;
+                    return origReplaceState(state, title, url);
+                };
+
+                parentWin.addEventListener('popstate', () => {
+                    const currSearch = parentWin.location.search || "";
+                    if (currSearch !== parentWin.__animeLastSearch) {
+                        parentWin.__animeLastSearch = currSearch;
+                        parentWin.location.reload();
+                    }
+                });
             }
         </script>
     """,

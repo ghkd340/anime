@@ -3580,6 +3580,24 @@ _clean_qp = {
 _curr_search = f"?{urllib.parse.urlencode(_clean_qp)}" if _clean_qp else ""
 _curr_search_js = json.dumps(_curr_search)
 
+_title_parts = []
+if _clean_qp.get("q"):
+    _title_parts.append(f"{_clean_qp['q']}")
+elif _clean_qp.get("va"):
+    _title_parts.append(f"성우: {_clean_qp['va']}")
+elif _clean_qp.get("char"):
+    _title_parts.append(f"캐릭터: {_clean_qp['char']}")
+elif _clean_qp.get("studio"):
+    _title_parts.append(f"제작사: {_clean_qp['studio']}")
+if _clean_qp.get("year"):
+    _title_parts.append(f"{_clean_qp['year']}년")
+if _clean_qp.get("season"):
+    _title_parts.append(f"{_clean_qp['season']}")
+if _clean_qp.get("genres"):
+    _title_parts.append(f"{_clean_qp['genres']}")
+_page_title_label = " · ".join(_title_parts) if _title_parts else "전체 목록"
+_page_title_js = json.dumps(f"{_page_title_label} | 애니 아카이브")
+
 st.components.v1.html(
     f"""
     <script>
@@ -3624,8 +3642,27 @@ st.components.v1.html(
             observer.observe(window.parent.document.body, {{ childList: true, subtree: true }});
         }}
 
-        // Streamlit Cloud가 postMessage로 URL을 교체하는 환경에서도 확실히 히스토리를 쌓기 위해
-        // 파이썬에서 전달한 현재 쿼리 문자열 기준으로 직접 pushState 호출
+        function getCleanBasePath(win) {{
+            const p = win.location.pathname || "/";
+            if (p === "/~/+/" || p.startsWith("/~/+/")) {{
+                return "/";
+            }}
+            return p;
+        }}
+
+        function normSearch(s) {{
+            if (!s) return "";
+            const sp = new URLSearchParams(s);
+            const sorted = new URLSearchParams();
+            Array.from(sp.keys()).sort().forEach(k => {{
+                if (["code", "state", "scope", "authuser", "prompt", "iss", "logout"].includes(k)) return;
+                const val = sp.get(k);
+                if (val) sorted.set(k, val);
+            }});
+            const str = sorted.toString();
+            return str ? "?" + str : "";
+        }}
+
         let targetWin = window.parent;
         try {{
             if (window.top && window.top.location && window.top.location.href) {{
@@ -3635,46 +3672,57 @@ st.components.v1.html(
             targetWin = window.parent;
         }}
 
-        function getCleanBasePath(win) {{
-            const p = win.location.pathname || "/";
-            if (p === "/~/+/" || p.startsWith("/~/+/")) {{
-                return "/";
-            }}
-            return p;
+        const serverSearch = normSearch({_curr_search_js});
+        const pageTitle = {_page_title_js};
+        try {{
+            targetWin.document.title = pageTitle;
+        }} catch (e) {{}}
+
+        // 1) 최초 1회만 현재 엔트리에 state 태깅 (중복 엔트리 생성 방지)
+        if (!targetWin.__animeHistoryReady) {{
+            targetWin.__animeHistoryReady = true;
+            targetWin.__animeLastNorm = serverSearch;
+            try {{
+                const basePath = getCleanBasePath(targetWin);
+                targetWin.history.replaceState({{ animeSearch: serverSearch }}, pageTitle, basePath + serverSearch);
+            }} catch (e) {{}}
+        }} else if (serverSearch !== targetWin.__animeLastNorm) {{
+            targetWin.__animeLastNorm = serverSearch;
+            try {{
+                const basePath = getCleanBasePath(targetWin);
+                const currTopNorm = normSearch(targetWin.location.search || "");
+                // 이미 같은 URL로 pop/이동된 상태라면 replaceState만, 새 필터 변경이면 pushState 1회
+                if (currTopNorm === serverSearch) {{
+                    targetWin.history.replaceState({{ animeSearch: serverSearch }}, pageTitle, basePath + serverSearch);
+                }} else {{
+                    targetWin.history.pushState({{ animeSearch: serverSearch }}, pageTitle, basePath + serverSearch);
+                }}
+            }} catch (e) {{}}
         }}
 
+        // 2) 크롬 뒤로/앞으로 가기 시 바뀐 쿼리로 실제 페이지(파이썬 앱) 재실행
         if (!targetWin.__animePopListenerAttached) {{
             targetWin.__animePopListenerAttached = true;
             targetWin.addEventListener('popstate', (e) => {{
-                targetWin.__animeFromPopstate = true;
                 const basePath = getCleanBasePath(targetWin);
                 const stateSearch = (e.state && typeof e.state.animeSearch === "string")
-                    ? e.state.animeSearch
+                    ? normSearch(e.state.animeSearch)
                     : null;
-                const currSearch = targetWin.location.search || "";
-                const destSearch = (stateSearch !== null) ? stateSearch : currSearch;
-                if (currSearch !== destSearch) {{
-                    // 현재 위치의 URL만 맞춰 교체하면 앞으로 가기 스택이 유지됨
+                const urlSearch = normSearch(targetWin.location.search || "");
+                const destSearch = stateSearch !== null ? stateSearch : urlSearch;
+
+                if (destSearch === targetWin.__animeLastNorm) {{
+                    return;
+                }}
+                targetWin.__animeLastNorm = destSearch;
+
+                // 앞으로 가기 스택을 유지한 채 바뀐 URL 기준으로 즉시 다시 로드
+                if (urlSearch !== destSearch) {{
                     targetWin.location.replace(basePath + destSearch);
                 }} else {{
                     targetWin.location.reload();
                 }}
             }});
-        }}
-
-        const serverSearch = {_curr_search_js};
-        if (targetWin.__animeLastPushedSearch === undefined) {{
-            targetWin.__animeLastPushedSearch = serverSearch;
-        }} else if (targetWin.__animeFromPopstate) {{
-            targetWin.__animeFromPopstate = false;
-            targetWin.__animeLastPushedSearch = serverSearch;
-        }} else if (serverSearch !== targetWin.__animeLastPushedSearch) {{
-            targetWin.__animeLastPushedSearch = serverSearch;
-            const basePath = getCleanBasePath(targetWin);
-            const nextUrl = basePath + serverSearch;
-            try {{
-                targetWin.history.pushState({{ animeSearch: serverSearch }}, "", nextUrl);
-            }} catch (e) {{}}
         }}
     </script>
 """,

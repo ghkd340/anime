@@ -697,6 +697,8 @@ def sync_user_data_to_session(user_email):
             st.session_state.custom_platforms = {
                 k: v for k, v in prefs["custom_platforms"].items() if is_valid_platform_url(str(v))
             }
+        if "show_comments" in prefs and isinstance(prefs["show_comments"], bool):
+            st.session_state.show_comments = prefs["show_comments"]
 
 
 def update_db(anime_id, action="add", rating=5.0, comment="", count=1, status="watched", at_dt=None) -> bool:
@@ -1424,6 +1426,8 @@ if "selected_platforms" not in st.session_state:
     st.session_state.selected_platforms = ["유튜브 (PV/OST)", "구글 검색"]
 if "custom_platforms" not in st.session_state:
     st.session_state.custom_platforms = {}
+if "show_comments" not in st.session_state:
+    st.session_state.show_comments = True
 if "pending_title_search" not in st.session_state:
     st.session_state.pending_title_search = None
 if "pending_filter_updates" not in st.session_state:
@@ -2236,6 +2240,19 @@ with st.sidebar:
                 if t_unit != st.session_state.time_unit:
                     st.session_state.time_unit = t_unit
                     update_user_setting("time_unit", t_unit)
+
+                st.divider()
+
+                st.markdown("**💬 카드 표시 설정**")
+                show_comm = st.toggle(
+                    "내 후기 표시",
+                    value=st.session_state.show_comments,
+                    key="show_comments_toggle",
+                )
+                if show_comm != st.session_state.show_comments:
+                    st.session_state.show_comments = show_comm
+                    update_user_setting("show_comments", show_comm)
+                    st.rerun()
 
                 st.divider()
 
@@ -3264,10 +3281,13 @@ def render_anime_card_grid(items, key_prefix):
                     score_html = "<div class='score-box' style='color:#bbb;'>☆☆☆☆☆ 0.0</div>"
 
                 user_comment = w_data.get("comment", "")
-                if is_w and user_comment:
-                    comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
+                if st.session_state.show_comments:
+                    if is_w and user_comment:
+                        comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
+                    else:
+                        comment_html = '<div class="empty-comment-box"></div>'
                 else:
-                    comment_html = '<div class="empty-comment-box"></div>'
+                    comment_html = ""
 
                 cover_img = (
                     anime.get("coverImage", {}).get("extraLarge")

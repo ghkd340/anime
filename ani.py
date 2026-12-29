@@ -2881,7 +2881,59 @@ if (
     has_active_filters = any([new_search, s_year, s_season, s_genres, s_ex_genres, s_rating > 0])
 
     if is_custom_sort:
-        if has_active_filters:
+        if has_active_filters and not new_search:
+            # 이미 캐시된 시청 기록 메타데이터로 필터링해 불필요한 전체 API 스캔 방지
+            meta_map = get_watched_metadata(target_ids)
+            req_genres = set(s_genres) if s_genres else None
+            ex_genres_set = set(s_ex_genres) if s_ex_genres else None
+            filtered_ids = []
+            for aid in target_ids:
+                meta = meta_map.get(aid)
+                if not meta:
+                    continue
+                if s_year is not None and meta.get("seasonYear") != s_year:
+                    continue
+                if s_season is not None and meta.get("season") != s_season:
+                    continue
+                if req_genres or ex_genres_set:
+                    item_genres = meta.get("genres") or ()
+                    if req_genres and not req_genres.issubset(item_genres):
+                        continue
+                    if ex_genres_set and not ex_genres_set.isdisjoint(item_genres):
+                        continue
+                filtered_ids.append(aid)
+
+            per_page = 24
+            start_idx = (st.session_state.page - 1) * per_page
+            end_idx = start_idx + per_page
+            paged_ids = filtered_ids[start_idx:end_idx]
+
+            if paged_ids:
+                data = fetch_anime(
+                    1,
+                    "POPULARITY_DESC",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ids=paged_ids,
+                    include_adult=s_adult,
+                    per_page=24,
+                )
+                if data and data["media"]:
+                    media_dict = {m["id"]: m for m in data["media"]}
+                    sorted_new_items = [media_dict[aid] for aid in paged_ids if aid in media_dict]
+                    existing_ids = {m["id"] for m in st.session_state.all_media}
+                    for item in sorted_new_items:
+                        if item["id"] not in existing_ids:
+                            st.session_state.all_media.append(item)
+                st.session_state.has_next = end_idx < len(filtered_ids)
+                st.session_state.total_pages = max(1, (len(filtered_ids) + per_page - 1) // per_page)
+            else:
+                st.session_state.has_next = False
+                st.session_state.total_pages = 1
+        elif has_active_filters:
             if not st.session_state.all_media:
                 all_fetched = []
                 temp_api_page = 1
@@ -2963,7 +3015,11 @@ if (
                             st.session_state.all_media.append(item)
 
                     st.session_state.has_next = end_idx < len(target_ids)
-                    st.session_state.total_pages = (len(target_ids) + per_page - 1) // per_page
+                    st.session_state.total_pages = max(1, (len(target_ids) + per_page - 1) // per_page)
+                else:
+                    st.session_state.has_next = False
+            else:
+                st.session_state.has_next = False
     else:
         if api_sort == "MY_SCORE_DESC":
             api_sort = "POPULARITY_DESC"
@@ -3027,6 +3083,84 @@ if (
                 break
             break
 
+
+def filter_and_sort_media_items(
+    items,
+    id_key,
+    s_adult,
+    s_year,
+    s_season,
+    s_genres,
+    s_ex_genres,
+    logged_in,
+    current_watched,
+    only_w,
+    only_wish,
+    only_not_w,
+    sort_choice,
+):
+    req_genres = set(s_genres) if s_genres else None
+    ex_genres_set = set(s_ex_genres) if s_ex_genres else None
+
+    filtered = []
+    for item in items:
+        if not s_adult and item.get("isAdult"):
+            continue
+        if s_year is not None and item.get("seasonYear") != s_year:
+            continue
+        if s_season is not None and item.get("season") != s_season:
+            continue
+        if req_genres or ex_genres_set:
+            item_genres = item.get("genres") or ()
+            if req_genres and not req_genres.issubset(item_genres):
+                continue
+            if ex_genres_set and not ex_genres_set.isdisjoint(item_genres):
+                continue
+        if logged_in:
+            m_id = item[id_key]
+            w_entry = current_watched.get(m_id)
+            is_w = w_entry is not None
+            w_status = w_entry.get("status", "watched") if is_w else None
+            if only_w and (not is_w or w_status != "watched"):
+                continue
+            if only_wish and (not is_w or w_status != "wish"):
+                continue
+            if only_not_w and is_w:
+                continue
+        filtered.append(item)
+
+    if not filtered:
+        return filtered
+
+    if sort_choice == "인기도순":
+        filtered.sort(key=lambda x: x.get("popularity") or 0, reverse=True)
+    elif sort_choice == "평점순":
+        filtered.sort(key=lambda x: x.get("averageScore") or 0, reverse=True)
+    elif sort_choice == "방영일순":
+        filtered.sort(
+            key=lambda x: (
+                (x.get("startDate") or {}).get("year") or 0,
+                (x.get("startDate") or {}).get("month") or 0,
+                (x.get("startDate") or {}).get("day") or 0,
+            ),
+            reverse=True,
+        )
+    elif sort_choice == "내 평점순":
+        filtered.sort(
+            key=lambda x: (
+                current_watched.get(x[id_key], {}).get("rating", 0),
+                current_watched.get(x[id_key], {}).get("count", 1),
+            ),
+            reverse=True,
+        )
+    elif sort_choice == "시청 순서순":
+        filtered.sort(
+            key=lambda x: get_watch_at_sort_key(current_watched.get(x[id_key], {})),
+            reverse=True,
+        )
+    return filtered
+
+
 # --- 성우 검색 결과 처리 ---
 filtered_va_groups = []
 if new_va_search:
@@ -3036,60 +3170,22 @@ if new_va_search:
         sort_choice = st.session_state.sort_by
 
         for group in raw_va_groups:
-            group_roles = []
-            for item in group["roles"]:
-                if not s_adult and item.get("isAdult"):
-                    continue
-                if s_year is not None and item.get("seasonYear") != s_year:
-                    continue
-                if s_season is not None and item.get("season") != s_season:
-                    continue
-                if s_genres and not all(g in item.get("genres", []) for g in s_genres):
-                    continue
-                if s_ex_genres and any(eg in item.get("genres", []) for eg in s_ex_genres):
-                    continue
-                if st.session_state.logged_in:
-                    m_id = item["anime_id"]
-                    is_w = m_id in current_watched
-                    w_status = current_watched.get(m_id, {}).get("status", "watched") if is_w else None
-
-                    if only_w and (not is_w or w_status != "watched"):
-                        continue
-                    if only_wish and (not is_w or w_status != "wish"):
-                        continue
-                    if only_not_w and is_w:
-                        continue
-
-                group_roles.append(item)
-
+            group_roles = filter_and_sort_media_items(
+                group["roles"],
+                "anime_id",
+                s_adult,
+                s_year,
+                s_season,
+                s_genres,
+                s_ex_genres,
+                st.session_state.logged_in,
+                current_watched,
+                only_w,
+                only_wish,
+                only_not_w,
+                sort_choice,
+            )
             if group_roles:
-                if sort_choice == "인기도순":
-                    group_roles.sort(key=lambda x: x.get("popularity", 0), reverse=True)
-                elif sort_choice == "평점순":
-                    group_roles.sort(key=lambda x: x.get("averageScore", 0) or 0, reverse=True)
-                elif sort_choice == "방영일순":
-                    group_roles.sort(
-                        key=lambda x: (
-                            x.get("startDate", {}).get("year") or 0,
-                            x.get("startDate", {}).get("month") or 0,
-                            x.get("startDate", {}).get("day") or 0,
-                        ),
-                        reverse=True,
-                    )
-                elif sort_choice == "내 평점순":
-                    group_roles.sort(
-                        key=lambda x: (
-                            current_watched.get(x["anime_id"], {}).get("rating", 0),
-                            current_watched.get(x["anime_id"], {}).get("count", 1),
-                        ),
-                        reverse=True,
-                    )
-                elif sort_choice == "시청 순서순":
-                    group_roles.sort(
-                        key=lambda x: get_watch_at_sort_key(current_watched.get(x["anime_id"], {})),
-                        reverse=True,
-                    )
-
                 filtered_va_groups.append(
                     {
                         "staff_id": group["staff_id"],
@@ -3109,57 +3205,21 @@ if new_char_search:
         sort_choice = st.session_state.sort_by
 
         for group in raw_character_groups:
-            group_roles = []
-            for item in group["roles"]:
-                if not s_adult and item.get("isAdult"):
-                    continue
-                if s_year is not None and item.get("seasonYear") != s_year:
-                    continue
-                if s_season is not None and item.get("season") != s_season:
-                    continue
-                if s_genres and not all(g in item.get("genres", []) for g in s_genres):
-                    continue
-                if s_ex_genres and any(eg in item.get("genres", []) for eg in s_ex_genres):
-                    continue
-                if st.session_state.logged_in:
-                    m_id = item["anime_id"]
-                    is_w = m_id in current_watched
-                    w_status = current_watched.get(m_id, {}).get("status", "watched") if is_w else None
-                    if only_w and (not is_w or w_status != "watched"):
-                        continue
-                    if only_wish and (not is_w or w_status != "wish"):
-                        continue
-                    if only_not_w and is_w:
-                        continue
-                group_roles.append(item)
-
-            if sort_choice == "인기도순":
-                group_roles.sort(key=lambda x: x.get("popularity", 0), reverse=True)
-            elif sort_choice == "평점순":
-                group_roles.sort(key=lambda x: x.get("averageScore", 0) or 0, reverse=True)
-            elif sort_choice == "방영일순":
-                group_roles.sort(
-                    key=lambda x: (
-                        x.get("startDate", {}).get("year") or 0,
-                        x.get("startDate", {}).get("month") or 0,
-                        x.get("startDate", {}).get("day") or 0,
-                    ),
-                    reverse=True,
-                )
-            elif sort_choice == "내 평점순":
-                group_roles.sort(
-                    key=lambda x: (
-                        current_watched.get(x["anime_id"], {}).get("rating", 0),
-                        current_watched.get(x["anime_id"], {}).get("count", 1),
-                    ),
-                    reverse=True,
-                )
-            elif sort_choice == "시청 순서순":
-                group_roles.sort(
-                    key=lambda x: get_watch_at_sort_key(current_watched.get(x["anime_id"], {})),
-                    reverse=True,
-                )
-
+            group_roles = filter_and_sort_media_items(
+                group["roles"],
+                "anime_id",
+                s_adult,
+                s_year,
+                s_season,
+                s_genres,
+                s_ex_genres,
+                st.session_state.logged_in,
+                current_watched,
+                only_w,
+                only_wish,
+                only_not_w,
+                sort_choice,
+            )
             if group_roles:
                 updated_group = dict(group)
                 updated_group["roles"] = group_roles
@@ -3171,59 +3231,21 @@ if new_studio_search:
     with st.spinner(f"'{new_studio_search}' 제작사 작품 일괄 검색 중..."):
         raw_studio_media = fetch_studio_media(new_studio_search)
         current_watched = st.session_state.watched_list or {}
-
-        for item in raw_studio_media:
-            if not s_adult and item.get("isAdult"):
-                continue
-            if s_year is not None and item.get("seasonYear") != s_year:
-                continue
-            if s_season is not None and item.get("season") != s_season:
-                continue
-            if s_genres and not all(g in item.get("genres", []) for g in s_genres):
-                continue
-            if s_ex_genres and any(eg in item.get("genres", []) for eg in s_ex_genres):
-                continue
-            if st.session_state.logged_in:
-                m_id = item["id"]
-                is_w = m_id in current_watched
-                w_status = current_watched.get(m_id, {}).get("status", "watched") if is_w else None
-
-                if only_w and (not is_w or w_status != "watched"):
-                    continue
-                if only_wish and (not is_w or w_status != "wish"):
-                    continue
-                if only_not_w and is_w:
-                    continue
-
-            filtered_studio_media.append(item)
-
-        sort_choice = st.session_state.sort_by
-        if sort_choice == "인기도순":
-            filtered_studio_media.sort(key=lambda x: x.get("popularity", 0), reverse=True)
-        elif sort_choice == "평점순":
-            filtered_studio_media.sort(key=lambda x: x.get("averageScore", 0) or 0, reverse=True)
-        elif sort_choice == "방영일순":
-            filtered_studio_media.sort(
-                key=lambda x: (
-                    x.get("startDate", {}).get("year") or 0,
-                    x.get("startDate", {}).get("month") or 0,
-                    x.get("startDate", {}).get("day") or 0,
-                ),
-                reverse=True,
-            )
-        elif sort_choice == "내 평점순":
-            filtered_studio_media.sort(
-                key=lambda x: (
-                    current_watched.get(x["id"], {}).get("rating", 0),
-                    current_watched.get(x["id"], {}).get("count", 1),
-                ),
-                reverse=True,
-            )
-        elif sort_choice == "시청 순서순":
-            filtered_studio_media.sort(
-                key=lambda x: get_watch_at_sort_key(current_watched.get(x["id"], {})),
-                reverse=True,
-            )
+        filtered_studio_media = filter_and_sort_media_items(
+            raw_studio_media,
+            "id",
+            s_adult,
+            s_year,
+            s_season,
+            s_genres,
+            s_ex_genres,
+            st.session_state.logged_in,
+            current_watched,
+            only_w,
+            only_wish,
+            only_not_w,
+            st.session_state.sort_by,
+        )
 
 
 # 7. 메인 화면 렌더링

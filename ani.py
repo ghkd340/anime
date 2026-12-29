@@ -10,6 +10,7 @@ import threading
 import concurrent.futures
 import extra_streamlit_components as stx
 import urllib.parse
+import html
 
 # 구글 인증 관련 라이브러리
 from google_auth_oauthlib.flow import Flow
@@ -366,6 +367,20 @@ DEFAULT_PLATFORMS = {
     "구글 검색": "https://www.google.com/search?q={query}+애니"
 }
 
+def safe_text(val) -> str:
+    return html.escape(str(val or ""))
+
+def normalize_watched_map(raw_map):
+    if not isinstance(raw_map, dict):
+        return {}
+    normalized = {}
+    for k, v in raw_map.items():
+        try:
+            normalized[int(k)] = v
+        except (TypeError, ValueError):
+            continue
+    return normalized
+
 # 2. Firebase 초기화
 @st.cache_resource
 def init_firebase():
@@ -427,7 +442,7 @@ def load_user_data_from_db(user_email):
             watched_data = data_dict.get("watched", {})
             preferences = data_dict.get("preferences", {})
             if data_dict.get("migrated"):
-                return {int(k): v for k, v in watched_data.items()}, preferences
+                return normalize_watched_map(watched_data), preferences
         
         legacy_ref = user_ref.collection("watched")
         legacy_check = list(legacy_ref.limit(1).stream())
@@ -442,7 +457,7 @@ def load_user_data_from_db(user_email):
         else:
             user_ref.set({"migrated": True}, merge=True)
             
-        return {int(k): v for k, v in watched_data.items()}, preferences
+        return normalize_watched_map(watched_data), preferences
     except Exception as e:
         err_msg = str(e)
         if "Quota exceeded" in err_msg or "ResourceExhausted" in err_msg or "429" in err_msg:
@@ -452,7 +467,7 @@ def load_user_data_from_db(user_email):
 
 def sync_user_data_to_session(user_email):
     watched, prefs = load_user_data_from_db(user_email)
-    st.session_state.watched_list = watched
+    st.session_state.watched_list = normalize_watched_map(watched)
     if prefs:
         if "time_unit" in prefs:
             st.session_state.time_unit = prefs["time_unit"]
@@ -499,13 +514,16 @@ def batch_update_db(data_dict):
         try:
             db_data = {}
             for aid, info in data_dict.items():
+                status_val = info.get('status', 'watched')
+                if status_val not in ('watched', 'wish', 'dropped'):
+                    status_val = 'watched'
                 db_data[str(aid)] = {
                     "id": int(aid),
                     "at": datetime.now(),
                     "rating": float(info.get('rating', 5.0)),
                     "comment": str(info.get('comment', "")),
                     "count": int(info.get('count', 1)),
-                    "status": info.get('status', 'watched')
+                    "status": status_val
                 }
             user_ref.set({"watched": db_data}, merge=True)
         except Exception: pass
@@ -649,7 +667,6 @@ def get_watched_metadata(ids, p_bar_container=None):
 def fetch_va_groups(va_name):
     if not va_name: return []
     
-    # 1. 성우 목록(최대 4명) 가져오기
     staff_search_query = '''
     query ($va: String) {
       Page (page: 1, perPage: 4) {
@@ -668,7 +685,6 @@ def fetch_va_groups(va_name):
         
     staff_list = data['Page']['staff']
     
-    # 2. 성우의 출연작을 최대 500개(50개씩 10페이지)까지 긁어오는 쿼리
     media_query = '''
     query ($id: Int, $page: Int) {
       Staff (id: $id) {
@@ -890,7 +906,6 @@ def fetch_character_groups(character_name):
             })
     return results
 
-
 # --- 제작사 검색 시 제작사의 모든 작품을 한 번에 가져오는 전용 함수 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_studio_media(studio_name, max_items=250):
@@ -1101,7 +1116,6 @@ def run_auth_shield():
                     """, height=0)
                     
                     sync_user_data_to_session(user_info["email"])
-                    import time; time.sleep(0.5)
                     st.query_params.clear()
                     st.rerun()
             except Exception: st.query_params.clear()
@@ -1150,7 +1164,6 @@ def fetch_anime(page, sort, year=None, season=None, genres=None, ex_genres=None,
     if page * per_page > 4800:
         return None
     
-    url = 'https://graphql.anilist.co'
     media_fields = """
     id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format genres
     studios(isMain: true) { nodes { id name } }
@@ -1266,7 +1279,6 @@ def show_anime_modal_dialog(anime):
         "Watch (시청 플랫폼)"
     ])
     
-    # 1. 내 기록 & 평점 탭
     with tab_record:
         if not st.session_state.logged_in:
             st.info("🔒 시청 기록과 평점을 남기려면 구글 로그인이 필요합니다.")
@@ -1278,7 +1290,7 @@ def show_anime_modal_dialog(anime):
                     st.session_state.code_verifier = flow.code_verifier
                     oauth_storage[state] = flow.code_verifier
                 st.markdown(
-                    f'<a href="{st.session_state.google_auth_url}" target="_blank" class="google-login-btn">구글 로그인</a>',
+                    f'<a href="{safe_text(st.session_state.google_auth_url)}" target="_blank" class="google-login-btn">구글 로그인</a>',
                     unsafe_allow_html=True,
                 )
         else:
@@ -1393,11 +1405,9 @@ def show_anime_modal_dialog(anime):
                         st.session_state.action_cnt += 1
                         st.rerun()
 
-    # 2. 개요 탭
     with tab_overview:
-        st.markdown(f"#### {title}")
+        st.markdown(f"#### {safe_text(title)}")
         
-        # --- 제작사 정보 (장르 선택 위) ---
         studios = anime.get('studios', {}).get('nodes', [])
         if studios:
             st.markdown("**🏢 제작사 (클릭 시 제작사 작품 검색)**")
@@ -1415,7 +1425,6 @@ def show_anime_modal_dialog(anime):
                             st.rerun()
             st.write("")
 
-        # --- 장르 선택 ---
         genres = [g for g in anime.get('genres', []) if g != "Hentai"]
         if genres:
             st.markdown("**🏷️ 장르 선택 (클릭 시 필터 추가)**")
@@ -1440,7 +1449,6 @@ def show_anime_modal_dialog(anime):
                 st.session_state.pending_title_search = title
                 st.rerun()
 
-    # 3. 성우 / 캐릭터 탭
     with tab_characters:
         with st.spinner("캐릭터 및 성우 정보를 불러오는 중..."):
             char_edges = fetch_anime_characters(a_id)
@@ -1470,18 +1478,18 @@ def show_anime_modal_dialog(anime):
                         st.markdown(f"""
                         <div class="char-card">
                             <div class="char-side">
-                                <img src="{char_img}" class="char-img" />
+                                <img src="{safe_text(char_img)}" class="char-img" />
                                 <div class="char-meta">
-                                    <div class="char-name" title="{char_name}">{char_name}</div>
-                                    <div class="char-sub">{role_label}</div>
+                                    <div class="char-name" title="{safe_text(char_name)}">{safe_text(char_name)}</div>
+                                    <div class="char-sub">{safe_text(role_label)}</div>
                                 </div>
                             </div>
                             <div class="va-side">
                                 <div class="va-meta">
-                                    <div class="char-sub">{va_lang}</div>
-                                    <div class="char-sub" style="font-weight:600; color:var(--text-color);" title="{va_native_name}">{va_native_name}</div>
+                                    <div class="char-sub">{safe_text(va_lang)}</div>
+                                    <div class="char-sub" style="font-weight:600; color:var(--text-color);" title="{safe_text(va_native_name)}">{safe_text(va_native_name)}</div>
                                 </div>
-                                <img src="{va_img}" class="va-img" />
+                                <img src="{safe_text(va_img)}" class="va-img" />
                             </div>
                         </div>
                         """, unsafe_allow_html=True)
@@ -1495,7 +1503,6 @@ def show_anime_modal_dialog(anime):
                                 st.rerun()
                         st.write("")
 
-    # 4. 시청 플랫폼 탭
     with tab_watch:
         st.markdown("**📺 플랫폼 검색 바로가기**")
         encoded_title = urllib.parse.quote(title)
@@ -1524,11 +1531,10 @@ with st.sidebar:
                 st.session_state.code_verifier = flow.code_verifier
                 oauth_storage[state] = flow.code_verifier
             
-            st.markdown(f'<a href="{st.session_state.google_auth_url}" target="_blank" class="google-login-btn">구글 로그인</a>', unsafe_allow_html=True)
+            st.markdown(f'<a href="{safe_text(st.session_state.google_auth_url)}" target="_blank" class="google-login-btn">구글 로그인</a>', unsafe_allow_html=True)
     else:
-        st.success(f"**{st.session_state.user_info.get('name')}**님")
+        st.success(f"**{safe_text(st.session_state.user_info.get('name'))}**님")
         
-        # --- 시청 통계 섹션 ---
         current_watched = st.session_state.watched_list or {}
         watched_count = len(current_watched)
         
@@ -1649,7 +1655,6 @@ with st.sidebar:
         watched_count_display = stats.get("watched_count_stats", 0)
         quarterly_stats = stats.get("quarterly_stats", {})
 
-        # 1. 설정 팝오버
         st.write("<div style='height: 10px;'></div>", unsafe_allow_html=True)
         col_title, col_opt = st.columns([3, 1])
         with col_title:
@@ -1696,14 +1701,12 @@ with st.sidebar:
                         else:
                             st.error("이름과 `{query}`가 포함된 URL을 입력해주세요.")
 
-        # 2. 시간 포맷팅 계산
         if st.session_state.time_unit == "일": total_time_str = f"{total_minutes / 1440:.1f}일"
         elif st.session_state.time_unit == "시간": total_time_str = f"{total_minutes / 60:.1f}시간"
         elif st.session_state.time_unit == "분": total_time_str = f"{total_minutes:,}분"
         elif st.session_state.time_unit == "초": total_time_str = f"{total_minutes * 60:,}초"
         else: total_time_str = f"{total_minutes / 60:.1f}시간"
 
-        # 3. 통합 통계 카드
         st.markdown(f"""
         <div style="background: rgba(76, 175, 80, 0.1); padding: 15px; border-radius: 12px; border: 1px solid rgba(76, 175, 80, 0.2); margin-bottom: 15px;">
             <div style="display: flex; justify-content: space-around; align-items: center; text-align: center; margin-bottom: 15px;">
@@ -1724,7 +1727,7 @@ with st.sidebar:
             </div>
             <div style="border-top: 1px dashed rgba(76, 175, 80, 0.2); padding-top: 15px; display: flex; justify-content: space-around; align-items: center; text-align: center;">
                 <div style="flex: 1;">
-                    <div style="font-size: 1.1rem; font-weight: bold; color: #4CAF50;">{total_time_str}</div>
+                    <div style="font-size: 1.1rem; font-weight: bold; color: #4CAF50;">{safe_text(total_time_str)}</div>
                     <div style="font-size: 0.65rem; color: var(--secondary-text-color);">총 시청 시간</div>
                 </div>
                 <div style="border-left: 1px solid rgba(76, 175, 80, 0.2); height: 25px;"></div>
@@ -1743,7 +1746,7 @@ with st.sidebar:
                     g_count = g_data[1]
                     st.markdown(f"""
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 4px; border-bottom: 1px solid #eee;">
-                        <span style="font-weight: 600; font-size: 0.9rem;">{g_name}</span>
+                        <span style="font-weight: 600; font-size: 0.9rem;">{safe_text(g_name)}</span>
                         <div style="text-align: right;">
                             <span style="color: #2e7d32; font-size: 0.85rem; font-weight: bold;">{g_count}작품</span>
                             <span style="color: #f39c12; font-size: 0.85rem; margin-left: 8px;">★ {g_avg:.2f}</span>
@@ -1767,7 +1770,7 @@ with st.sidebar:
                                 st.markdown(f"""
                                 <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 4px; border-bottom: 1px solid #eee;">
                                     <div style="flex: 0 0 auto;">
-                                        <a href="?year_filter={y}&season_filter={s_lab}" target="_self" style="text-decoration: none; color: inherit; font-weight: 600; font-size: 0.9rem;">{s_lab}</a>
+                                        <span style="font-weight: 600; font-size: 0.9rem;">{safe_text(s_lab)}</span>
                                     </div>
                                     <div class="q-stat-text" style="text-align: right;">
                                         <span style="color: #2e7d32; font-size: 0.85rem; font-weight: bold;">{count}작품</span>
@@ -1777,15 +1780,20 @@ with st.sidebar:
                                 """, unsafe_allow_html=True)
                                 
                                 if st.button(f"선택: {s_lab}", key=f"q_filter_btn_{y}_{s_val}", use_container_width=True):
-                                    st.session_state.year_filter = y
-                                    st.session_state.season_filter = s_lab
+                                    st.query_params["year"] = str(y)
+                                    st.query_params["season"] = s_lab
                                     if st.session_state.logged_in:
-                                        st.session_state.watch_filter = "본 작품만"
+                                        st.query_params["watch"] = "본 작품만"
+                                    st.session_state.all_media = []
+                                    st.session_state.page = 1
+                                    st.session_state.api_page = 1
+                                    st.session_state.has_next = True
+                                    st.session_state.is_random_mode = False
+                                    st.session_state.random_media = None
                                     st.rerun()
             else:
                 st.caption("시청 완료 데이터가 없습니다.")
 
-        # --- 데이터 내보내기/가져오기 섹션 ---
         with st.expander("💾 데이터 내보내기/가져오기"):
             if watched_count > 0:
                 if st.button("📦 내보낼 데이터 준비하기", use_container_width=True):
@@ -1800,7 +1808,8 @@ with st.sidebar:
                                 "title": meta.get("title", {"native": "Unknown", "romaji": "Unknown"}),
                                 "rating": info.get("rating", 5.0),
                                 "comment": info.get("comment", ""),
-                                "count": info.get("count", 1)
+                                "count": info.get("count", 1),
+                                "status": info.get("status", "watched"),
                             }
                         
                         json_str = json.dumps(export_dict, ensure_ascii=False, indent=2)
@@ -1825,17 +1834,19 @@ with st.sidebar:
                         for k, v in import_data.items():
                             try:
                                 aid = int(k)
+                                status_val = v.get("status", "watched")
+                                if status_val not in ("watched", "wish", "dropped"):
+                                    status_val = "watched"
                                 valid_data[aid] = {
                                     "rating": float(v.get("rating", 5.0)),
                                     "comment": str(v.get("comment", "")),
-                                    "count": int(v.get("count", 1))
+                                    "count": int(v.get("count", 1)),
+                                    "status": status_val,
                                 }
                             except: continue
                         
                         if valid_data:
-                            if st.session_state.watched_list is None:
-                                st.session_state.watched_list = {}
-                            
+                            st.session_state.watched_list = normalize_watched_map(st.session_state.watched_list)
                             st.session_state.watched_list.update(valid_data)
                             batch_update_db(st.session_state.watched_list)
                             st.success(f"✅ {len(valid_data)}개의 데이터를 성공적으로 가져왔습니다!")
@@ -1853,7 +1864,7 @@ with st.sidebar:
                         load_user_data_from_db.clear()
                         user_email = st.session_state.user_info.get("email")
                         sync_user_data_to_session(user_email)
-                        st.toast(f"✅ 동기화 완료!")
+                        st.toast("✅ 동기화 완료!")
                         st.rerun()
                     except Exception as e:
                         st.error(f"동기화 오류: {str(e)}")
@@ -1900,12 +1911,10 @@ with st.sidebar:
         st.session_state.is_random_mode = False
 
     def reset_all_filters():
-        # 1. URL 파라미터 삭제 (성인물 포함 'adult'는 제외)
         for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch"]:
             if key in st.query_params:
                 del st.query_params[key]
         
-        # 2. 검색어 상태 초기화 (기존 4개 검색창 및 통합 검색창 모두 대응)
         for k in ["search_input", "va_search_input", "char_search_input", "studio_search_input",
                   "prev_q", "prev_va", "prev_char", "prev_studio", "unified_search_input"]:
             if k in st.session_state:
@@ -1915,7 +1924,6 @@ with st.sidebar:
         if "prev_unified_search" in st.session_state:
             st.session_state.prev_unified_search = ("제목", "")
         
-        # 3. 필터 위젯 상태 초기화 (성인물 포함 'adult_filter'는 제외)
         st.session_state.year_filter = "전체"
         st.session_state.season_filter = "전체"
         st.session_state.genre_filter = []
@@ -1923,7 +1931,6 @@ with st.sidebar:
         if "watch_filter" in st.session_state:
             st.session_state.watch_filter = "전체"
         
-        # 4. 목록 및 페이지 상태 초기화
         st.session_state.all_media = []
         st.session_state.page = 1
         st.session_state.api_page = 1
@@ -1931,7 +1938,6 @@ with st.sidebar:
         st.session_state.is_random_mode = False
         st.session_state.random_media = None
 
-# 현재 URL 쿼리 파라미터에서 검색어 및 검색 타입 파악
     search_q = st.query_params.get("q", "")
     search_va = st.query_params.get("va", "")
     search_char = st.query_params.get("char", "")
@@ -1946,7 +1952,6 @@ with st.sidebar:
         "제작사": "예: MAPPA, Kyoto Animation"
     }
 
-    # 외부 버튼(모달 내 성우/제작사/제목 클릭 등)으로 query_params가 바뀐 경우 동기화
     if search_va:
         active_type = "성우"
         active_query = search_va
@@ -1968,7 +1973,6 @@ with st.sidebar:
         st.session_state.search_type_select = active_type
         st.session_state.prev_unified_search = (active_type, active_query)
 
-    # 1) 통합 검색창
     typed_query = st.text_input(
         "검색",
         placeholder=placeholder_map.get(active_type, "검색어 입력"),
@@ -1976,7 +1980,6 @@ with st.sidebar:
         label_visibility="collapsed"
     )
 
-    # 2) 검색창 아래 작은 셀렉트박스
     selected_type = st.selectbox(
         "검색 대상",
         search_types,
@@ -1985,7 +1988,6 @@ with st.sidebar:
         label_visibility="collapsed"
     )
 
-    # 모바일 키보드 처리 스크립트 (통합 검색창 및 검색 대상 셀렉트박스 반영)
     st.components.v1.html("""
         <script>
             function setupInputs() {
@@ -2018,24 +2020,16 @@ with st.sidebar:
                 });
             }
 
-            setupInputs();
-
-            const observer = new MutationObserver((mutations) => {
+            if (!window.parent.__animeInputObserverAttached) {
+                window.parent.__animeInputObserverAttached = true;
                 setupInputs();
-            });
-
-            observer.observe(window.parent.document.body, {
-                childList: true,
-                subtree: true
-            });
-
-            window.parent.addEventListener('popstate', function(event) {
-                window.parent.location.reload();
-            });
+                const observer = new MutationObserver(() => setupInputs());
+                observer.observe(window.parent.document.body, { childList: true, subtree: true });
+                window.parent.addEventListener('popstate', () => window.parent.location.reload());
+            }
         </script>
     """, height=0)
 
-    # 검색어나 검색 대상이 변경되었을 때 URL 파라미터 업데이트
     if (selected_type, typed_query) != (active_type, active_query):
         for p in ["q", "va", "char", "studio"]:
             if p in st.query_params:
@@ -2043,101 +2037,21 @@ with st.sidebar:
         if typed_query:
             st.query_params[type_param_map[selected_type]] = typed_query
         st.session_state.prev_unified_search = (selected_type, typed_query)
+        st.session_state.all_media = []
         st.session_state.page = 1
+        st.session_state.api_page = 1
+        st.session_state.has_next = True
+        st.session_state.is_random_mode = False
+        st.session_state.random_media = None
         st.rerun()
 
-    # 기존 아래쪽 로직이 그대로 동작하도록 변수 매핑 유지
     new_search = typed_query if selected_type == "제목" else ""
     new_va_search = typed_query if selected_type == "성우" else ""
     new_char_search = typed_query if selected_type == "캐릭터" else ""
     new_studio_search = typed_query if selected_type == "제작사" else ""
 
-    st.components.v1.html("""
-        <script>
-            function setupInputs() {
-                const doc = window.parent.document;
-                const inputs = doc.querySelectorAll('input');
-                
-                inputs.forEach(input => {
-                    if (input.placeholder === "영문 또는 일문 제목" || input.placeholder === "성우 이름 (영문/일문)" || input.placeholder === "캐릭터 이름 (영문/일문)" || input.placeholder === "예: MAPPA, Kyoto Animation") {
-                        input.type = "search";
-                        input.setAttribute("enterkeyhint", "search");
-                        input.addEventListener("keydown", (e) => {
-                            if (e.key === "Enter") input.blur();
-                        });
-                        return;
-                    }
-                    
-                    const container = input.closest('div[data-testid="stSelectbox"], div[data-testid="stMultiSelect"]');
-                    if (container) {
-                        const label = container.querySelector('label');
-                        const labelText = label ? label.textContent.trim() : "";
-                        const targetLabels = ["년도", "분기", "포함 장르", "제외 장르", "시청 여부", "시간 단위", "정렬 방식", "표시할 플랫폼 선택"];
-                        
-                        if (targetLabels.includes(labelText)) {
-                            input.setAttribute('inputmode', 'none');
-                            input.setAttribute('readonly', 'true');
-                            input.style.cursor = 'pointer';
-                        }
-                    }
-                });
-            }
-
-            setupInputs();
-
-            const observer = new MutationObserver((mutations) => {
-                setupInputs();
-            });
-
-            observer.observe(window.parent.document.body, {
-                childList: true,
-                subtree: true
-            });
-
-            window.parent.addEventListener('popstate', function(event) {
-                window.parent.location.reload();
-            });
-        </script>
-    """, height=0)
-
-    if new_search != search_q:
-        if "va" in st.query_params: del st.query_params["va"]
-        if "studio" in st.query_params: del st.query_params["studio"]
-        if "char" in st.query_params: del st.query_params["char"]
-        st.query_params["q"] = new_search
-        st.session_state.prev_q = new_search
-        st.session_state.page = 1
-        st.rerun()
-
-    if new_va_search != search_va:
-        if "q" in st.query_params: del st.query_params["q"]
-        if "studio" in st.query_params: del st.query_params["studio"]
-        if "char" in st.query_params: del st.query_params["char"]
-        st.query_params["va"] = new_va_search
-        st.session_state.prev_va = new_va_search
-        st.session_state.page = 1
-        st.rerun()
-
-    if new_char_search != search_char:
-        for param in ["q", "va", "studio"]:
-            if param in st.query_params: del st.query_params[param]
-        st.query_params["char"] = new_char_search
-        st.session_state.prev_char = new_char_search
-        st.session_state.page = 1
-        st.rerun()
-
-    if new_studio_search != search_studio:
-        if "q" in st.query_params: del st.query_params["q"]
-        if "va" in st.query_params: del st.query_params["va"]
-        if "char" in st.query_params: del st.query_params["char"]
-        st.query_params["studio"] = new_studio_search
-        st.session_state.prev_studio = new_studio_search
-        st.session_state.page = 1
-        st.rerun()
-
     st.divider()
 
-    # --- 새로고침 시에도 유지되는 URL 연동 필터 ---
     years = ["전체"] + list(range(datetime.now().year, 1989, -1))
     url_year = st.query_params.get("year", "전체")
     year_idx = years.index(int(url_year)) if url_year.isdigit() and int(url_year) in years else 0
@@ -2441,7 +2355,7 @@ if not new_va_search and not new_char_search and not new_studio_search and st.se
                 else: break
             else: break
 
-# --- 성우 검색 결과 처리: 성우별 인물 분리 및 정렬 ---
+# --- 성우 검색 결과 처리 ---
 filtered_va_groups = []
 if new_va_search:
     with st.spinner(f"'{new_va_search}' 성우의 전체 출연작을 불러오는 중..."):
@@ -2508,7 +2422,7 @@ if new_va_search:
                     "roles": group_roles
                 })
 
-# --- 캐릭터 검색 결과 처리: 캐릭터별 작품 분리 및 정렬 ---
+# --- 캐릭터 검색 결과 처리 ---
 filtered_character_groups = []
 if new_char_search:
     with st.spinner(f"'{new_char_search}' 캐릭터의 출연 작품을 불러오는 중..."):
@@ -2650,20 +2564,20 @@ with h_col2:
 
 st.divider()
 
-# --- 성우 검색 결과 렌더링 (성우별 섹션 분리) ---
+# --- 성우 검색 결과 렌더링 ---
 if new_va_search:
     if not filtered_va_groups:
         st.info("조건에 맞는 성우의 출연 정보가 없습니다.")
     else:
         for g_idx, group in enumerate(filtered_va_groups):
-            avatar_html = f'<img src="{group["staff_image"]}" class="va-section-avatar" />' if group["staff_image"] else ''
-            native_info = f"({group['name_native']})" if group['name_native'] else ""
+            avatar_html = f'<img src="{safe_text(group["staff_image"])}" class="va-section-avatar" />' if group["staff_image"] else ''
+            native_info = f"({safe_text(group['name_native'])})" if group['name_native'] else ""
             
             st.markdown(f"""
             <div class="va-section-header">
                 {avatar_html}
                 <div>
-                    <div class="va-section-name">🎙️ {group['name_full']} {native_info}</div>
+                    <div class="va-section-name">🎙️ {safe_text(group['name_full'])} {native_info}</div>
                     <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
                 </div>
             </div>
@@ -2677,11 +2591,11 @@ if new_va_search:
                     with cols[j]:
                         st.markdown(f"""
                         <div class="va-role-card">
-                            <img src="{item['char_img']}" class="va-char-bg" />
-                            <img src="{item['anime_cover']}" class="va-media-thumb" title="{item['anime_title']}" />
+                            <img src="{safe_text(item['char_img'])}" class="va-char-bg" />
+                            <img src="{safe_text(item['anime_cover'])}" class="va-media-thumb" title="{safe_text(item['anime_title'])}" />
                         </div>
-                        <div class="va-role-title" title="{item['char_name']}">{item['char_name']}</div>
-                        <div class="va-char-title" title="{item['anime_title']}">{item['anime_title']}</div>
+                        <div class="va-role-title" title="{safe_text(item['char_name'])}">{safe_text(item['char_name'])}</div>
+                        <div class="va-char-title" title="{safe_text(item['anime_title'])}">{safe_text(item['anime_title'])}</div>
                         """, unsafe_allow_html=True)
                         
                         if st.button("작품 검색", key=f"btn_character_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
@@ -2696,8 +2610,8 @@ elif new_char_search:
         st.info("조건에 맞는 캐릭터의 출연 작품 정보가 없습니다.")
     else:
         for g_idx, group in enumerate(filtered_character_groups):
-            avatar_html = f'<img src="{group["character_image"]}" class="va-section-avatar" />' if group.get("character_image") else ''
-            native_info = f"({group['name_native']})" if group.get('name_native') else ""
+            avatar_html = f'<img src="{safe_text(group["character_image"])}" class="va-section-avatar" />' if group.get("character_image") else ''
+            native_info = f"({safe_text(group['name_native'])})" if group.get('name_native') else ""
             first_anime_id = group['roles'][0]['anime_id'] if group.get('roles') else None
             va_name = get_character_va_name(group.get('character_id'), first_anime_id)
 
@@ -2707,7 +2621,7 @@ elif new_char_search:
                 <div class="va-section-header" style="margin-top: 15px; margin-bottom: 12px;">
                     {avatar_html}
                     <div>
-                        <div class="va-section-name">👤 {group['name_full']} {native_info}</div>
+                        <div class="va-section-name">👤 {safe_text(group['name_full'])} {native_info}</div>
                         <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
                     </div>
                 </div>
@@ -2731,10 +2645,10 @@ elif new_char_search:
                     with cols[j]:
                         st.markdown(f"""
                         <div class="va-role-card">
-                            <img src="{item['anime_cover']}" class="va-char-bg" title="{item['anime_title']}" />
+                            <img src="{safe_text(item['anime_cover'])}" class="va-char-bg" title="{safe_text(item['anime_title'])}" />
                         </div>
-                        <div class="va-role-title" title="{item['char_name']}">{item['char_name']}</div>
-                        <div class="va-char-title" title="{item['anime_title']}">{item['anime_title']}</div>
+                        <div class="va-role-title" title="{safe_text(item['char_name'])}">{safe_text(item['char_name'])}</div>
+                        <div class="va-char-title" title="{safe_text(item['anime_title'])}">{safe_text(item['anime_title'])}</div>
                         """, unsafe_allow_html=True)
                         if st.button("작품 검색", key=f"btn_va_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
                             st.session_state.pending_title_search = item['anime_title']
@@ -2762,16 +2676,16 @@ elif new_studio_search:
                         if status == "wish":
                             wish_ep = w_data.get("count", 0)
                             wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                            badge_html = f'<div class="wish-badge">✓ 보관{wish_ep_str}</div>'
+                            badge_html = f'<div class="wish-badge">✓ 보관{safe_text(wish_ep_str)}</div>'
                         elif status == "dropped":
                             drop_ep = w_data.get("count", 0)
                             ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
-                            badge_html = f'<div class="dropped-badge">✖ 하차{ep_str}</div>'
+                            badge_html = f'<div class="dropped-badge">✖ 하차{safe_text(ep_str)}</div>'
                         else:
                             user_rating = w_data.get("rating", 5.0)
                             user_count = w_data.get("count", 1)
                             count_str = f" ({user_count}회)" if user_count > 1 else ""
-                            badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{count_str}</div>'
+                            badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
                     else:
                         badge_html = '<div style="height:1.5rem; margin-bottom:5px;"></div>'
 
@@ -2793,7 +2707,7 @@ elif new_studio_search:
 
                     user_comment = w_data.get("comment", "")
                     if is_w and user_comment:
-                        comment_html = f'<div class="user-comment-box">{user_comment}</div>'
+                        comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
                     else:
                         comment_html = '<div class="empty-comment-box"></div>'
 
@@ -2802,9 +2716,9 @@ elif new_studio_search:
                     st.markdown(f"""
                     <div class="anime-card-container">
                         {badge_html}
-                        <div class='anime-title-box'>{title}</div>
-                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{a_format}</div>
-                        <div class='anime-info-box'>📅 {a_year}년 {a_season}</div>
+                        <div class='anime-title-box'>{safe_text(title)}</div>
+                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{safe_text(a_format)}</div>
+                        <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
                         {score_html}
                         {comment_html}
                     </div>
@@ -2836,16 +2750,16 @@ else:
                         if status == "wish":
                             wish_ep = w_data.get("count", 0)
                             wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                            badge_html = f'<div class="wish-badge">✓ 보관{wish_ep_str}</div>'
+                            badge_html = f'<div class="wish-badge">✓ 보관{safe_text(wish_ep_str)}</div>'
                         elif status == "dropped":
                             drop_ep = w_data.get("count", 0)
                             ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
-                            badge_html = f'<div class="dropped-badge">✖ 하차{ep_str}</div>'
+                            badge_html = f'<div class="dropped-badge">✖ 하차{safe_text(ep_str)}</div>'
                         else:
                             user_rating = w_data.get("rating", 5.0)
                             user_count = w_data.get("count", 1)
                             count_str = f" ({user_count}회)" if user_count > 1 else ""
-                            badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{count_str}</div>'
+                            badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
                     else:
                         badge_html = '<div style="height:1.5rem; margin-bottom:5px;"></div>'
 
@@ -2867,7 +2781,7 @@ else:
 
                     user_comment = w_data.get("comment", "")
                     if is_w and user_comment:
-                        comment_html = f'<div class="user-comment-box">{user_comment}</div>'
+                        comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
                     else:
                         comment_html = '<div class="empty-comment-box"></div>'
 
@@ -2876,9 +2790,9 @@ else:
                     st.markdown(f"""
                     <div class="anime-card-container">
                         {badge_html}
-                        <div class='anime-title-box'>{title}</div>
-                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{a_format}</div>
-                        <div class='anime-info-box'>📅 {a_year}년 {a_season}</div>
+                        <div class='anime-title-box'>{safe_text(title)}</div>
+                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{safe_text(a_format)}</div>
+                        <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
                         {score_html}
                         {comment_html}
                     </div>
@@ -2887,8 +2801,6 @@ else:
                     btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
                     if st.button(btn_modal_label, key=f"btn_open_dlg_{a_id}", use_container_width=True):
                         show_anime_modal_dialog(anime)
-
-                    st.markdown('</div>', unsafe_allow_html=True)
 
                 st.write("") 
 

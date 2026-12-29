@@ -6,6 +6,7 @@ import hmac
 import html
 import json
 import random
+import threading
 import time
 import urllib.parse
 
@@ -16,6 +17,7 @@ from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
 from google_auth_oauthlib.flow import Flow
 import requests
+from requests.adapters import HTTPAdapter
 import streamlit as st
 
 # 1. 사이트 기본 설정
@@ -772,14 +774,34 @@ def update_user_setting(key, value) -> bool:
         return False
 
 
+# --- HTTP Keep-Alive 연결 풀 및 공용 메타데이터 캐시 ---
+@st.cache_resource
+def get_http_session() -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+@st.cache_resource
+def get_global_metadata_cache():
+    return {"data": {}, "lock": threading.Lock()}
+
+
 # --- API 공통 요청 함수 ---
 def safe_anilist_request(query, variables, max_retries=3):
     url = "https://graphql.anilist.co"
+    session = get_http_session()
     for i in range(max_retries):
         try:
-            res = requests.post(url, json={"query": query, "variables": variables}, timeout=15)
+            res = session.post(url, json={"query": query, "variables": variables}, timeout=15)
             if res.status_code == 429:
-                retry_after = int(res.headers.get("Retry-After", 1))
+                raw_retry = res.headers.get("Retry-After", "1")
+                try:
+                    retry_after = max(1, int(raw_retry))
+                except ValueError:
+                    retry_after = 1
                 time.sleep(retry_after + i)
                 continue
 
@@ -804,7 +826,7 @@ def safe_anilist_request(query, variables, max_retries=3):
 
 
 # --- 유틸리티 함수 ---
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=604800, show_spinner=False)
 def fetch_metadata_from_api(missing_ids):
     if not missing_ids:
         return {}
@@ -856,9 +878,13 @@ def fetch_metadata_from_api(missing_ids):
                 }
         return chunk_data
 
+    # 50개 이하 단일 청크는 불필요한 중첩 스레드 풀 없이 즉시 호출
+    if len(missing_ids) <= 50:
+        return fetch_chunk(missing_ids)
+
     results = {}
     chunks = [missing_ids[i : i + 50] for i in range(0, len(missing_ids), 50)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         future_to_chunk = {executor.submit(fetch_chunk, chunk): chunk for chunk in chunks}
         for future in concurrent.futures.as_completed(future_to_chunk):
             results.update(future.result())
@@ -871,7 +897,17 @@ def get_watched_metadata(ids, p_bar_container=None):
     if "metadata_storage" not in st.session_state:
         st.session_state.metadata_storage = {}
 
-    clean_ids = list(set(int(x) for x in ids))
+    global_cache = get_global_metadata_cache()
+    global_data = global_cache["data"]
+    global_lock = global_cache["lock"]
+
+    # set 대신 sorted()로 ID 순서를 고정해 @st.cache_data 캐시 히트율 유지
+    clean_ids = sorted(set(int(x) for x in ids))
+    with global_lock:
+        for aid in clean_ids:
+            if aid not in st.session_state.metadata_storage and aid in global_data:
+                st.session_state.metadata_storage[aid] = global_data[aid]
+
     missing_ids = [
         i
         for i in clean_ids
@@ -883,7 +919,8 @@ def get_watched_metadata(ids, p_bar_container=None):
         chunks = [missing_ids[i : i + 50] for i in range(0, len(missing_ids), 50)]
         total_chunks = len(chunks)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        # 동시 요청 수를 3으로 제한해 AniList 429(Rate Limit) 대기 지연 방지
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
             future_to_chunk = {
                 executor.submit(fetch_metadata_from_api, tuple(chunk)): chunk for chunk in chunks
             }
@@ -891,7 +928,10 @@ def get_watched_metadata(ids, p_bar_container=None):
             for future in concurrent.futures.as_completed(future_to_chunk):
                 try:
                     res = future.result()
-                    st.session_state.metadata_storage.update(res)
+                    if res:
+                        st.session_state.metadata_storage.update(res)
+                        with global_lock:
+                            global_data.update(res)
                     completed += 1
                     if p_bar_container:
                         progress = completed / total_chunks
@@ -1032,7 +1072,7 @@ def fetch_va_groups(va_name):
         }
 
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(fetch_all_roles_for_staff, st_item) for st_item in staff_list]
         for f in futures:
             res = f.result()
@@ -1124,9 +1164,18 @@ def fetch_character_groups(character_name):
       }
     }
     """
-    results = []
-    for character in data["Page"]["characters"]:
+    def fetch_roles_for_character(character):
         roles = []
+        char_img = (
+            character.get("image", {}).get("large")
+            or character.get("image", {}).get("medium")
+            or NO_IMG_PORTRAIT
+        )
+        char_name = (
+            character.get("name", {}).get("native")
+            or character.get("name", {}).get("full")
+            or "Unknown"
+        )
         for page in range(1, 11):
             media_data, _media_errors = safe_anilist_request(
                 media_query, {"id": character["id"], "page": page}
@@ -1146,12 +1195,8 @@ def fetch_character_groups(character_name):
                         "anime_cover": anime.get("coverImage", {}).get("large")
                         or anime.get("coverImage", {}).get("extraLarge")
                         or NO_IMG_SMALL,
-                        "char_img": character.get("image", {}).get("large")
-                        or character.get("image", {}).get("medium")
-                        or NO_IMG_PORTRAIT,
-                        "char_name": character.get("name", {}).get("native")
-                        or character.get("name", {}).get("full")
-                        or "Unknown",
+                        "char_img": char_img,
+                        "char_name": char_name,
                         "season": anime.get("season"),
                         "seasonYear": anime.get("seasonYear"),
                         "genres": anime.get("genres") or [],
@@ -1164,19 +1209,22 @@ def fetch_character_groups(character_name):
                 )
             if not media_result.get("pageInfo", {}).get("hasNextPage"):
                 break
-        if roles:
-            results.append(
-                {
-                    "character_id": character["id"],
-                    "name_full": character.get("name", {}).get("full") or "Unknown",
-                    "name_native": character.get("name", {}).get("native") or "",
-                    "character_image": character.get("image", {}).get("large")
-                    or character.get("image", {}).get("medium")
-                    or "",
-                    "roles": roles,
-                }
-            )
-    return results
+        if not roles:
+            return None
+        return {
+            "character_id": character["id"],
+            "name_full": character.get("name", {}).get("full") or "Unknown",
+            "name_native": character.get("name", {}).get("native") or "",
+            "character_image": character.get("image", {}).get("large")
+            or character.get("image", {}).get("medium")
+            or "",
+            "roles": roles,
+        }
+
+    characters = data["Page"]["characters"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        fetched = list(executor.map(fetch_roles_for_character, characters))
+    return [item for item in fetched if item]
 
 
 # --- 제작사 검색 시 제작사의 모든 작품을 한 번에 가져오는 전용 함수 ---
@@ -3345,6 +3393,23 @@ elif new_char_search:
     if not filtered_character_groups:
         st.info("조건에 맞는 캐릭터의 출연 작품 정보가 없습니다.")
     else:
+        va_lookup_pairs = [
+            (g.get("character_id"), g["roles"][0]["anime_id"] if g.get("roles") else None)
+            for g in filtered_character_groups
+        ]
+        va_name_map = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {
+                executor.submit(get_character_va_name, cid, aid): (cid, aid)
+                for cid, aid in va_lookup_pairs
+                if cid and aid
+            }
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    va_name_map[futures[future]] = future.result()
+                except Exception:
+                    va_name_map[futures[future]] = ""
+
         for g_idx, group in enumerate(filtered_character_groups):
             avatar_html = (
                 f'<img src="{safe_text(group["character_image"])}" class="va-section-avatar" />'
@@ -3353,7 +3418,7 @@ elif new_char_search:
             )
             native_info = f"({safe_text(group['name_native'])})" if group.get("name_native") else ""
             first_anime_id = group["roles"][0]["anime_id"] if group.get("roles") else None
-            va_name = get_character_va_name(group.get("character_id"), first_anime_id)
+            va_name = va_name_map.get((group.get("character_id"), first_anime_id), "")
 
             hdr_col1, hdr_col2 = st.columns([6, 2])
             with hdr_col1:

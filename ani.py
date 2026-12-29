@@ -1419,7 +1419,9 @@ if "total_pages" not in st.session_state:
 if "action_cnt" not in st.session_state:
     st.session_state.action_cnt = 0
 if "genre_filter" not in st.session_state:
-    st.session_state.genre_filter = []
+    st.session_state.genre_filter = [
+        g for g in st.query_params.get("genres", "").split(",") if g in GENRE_KO_TO_EN
+    ]
 if "time_unit" not in st.session_state:
     st.session_state.time_unit = "시간"
 if "selected_platforms" not in st.session_state:
@@ -2584,10 +2586,11 @@ with st.sidebar:
         label_visibility="collapsed",
     )
 
+    if st.session_state.get("search_type_select") not in SEARCH_TYPES:
+        st.session_state.search_type_select = active_type if active_type in SEARCH_TYPES else "제목"
     selected_type = st.selectbox(
         "검색 대상",
         SEARCH_TYPES,
-        index=SEARCH_TYPES.index(active_type) if active_type in SEARCH_TYPES else 0,
         key="search_type_select",
         label_visibility="collapsed",
     )
@@ -2692,13 +2695,6 @@ with st.sidebar:
         st.session_state.genre_filter = [
             g for g in st.query_params.get("genres", "").split(",") if g in GENRE_KO_TO_EN
         ]
-    elif not st.session_state.genre_filter and st.query_params.get("genres"):
-        # 최초 로드 시 비어 있던 경우에만 URL에서 복원
-        if "genres_initialized" not in st.session_state:
-            st.session_state.genre_filter = [
-                g for g in st.query_params.get("genres", "").split(",") if g in GENRE_KO_TO_EN
-            ]
-    st.session_state.genres_initialized = True
 
     selected_genres = st.multiselect("포함 장르", list(GENRE_KO_TO_EN.keys()), key="genre_filter")
     s_genres = [GENRE_KO_TO_EN[g] for g in selected_genres] if selected_genres else None
@@ -3399,10 +3395,11 @@ with h_col2:
             else:
                 st.query_params["sort"] = chosen
 
+        if st.session_state.get("sort_selector") not in available_sorts:
+            st.session_state.sort_selector = current_sort
         st.selectbox(
             "정렬 방식",
             available_sorts,
-            index=available_sorts.index(current_sort),
             key="sort_selector",
             on_change=on_sort_change,
             label_visibility="collapsed",

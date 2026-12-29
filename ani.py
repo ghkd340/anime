@@ -1,21 +1,22 @@
-import streamlit as st
-import requests
+import base64
+import concurrent.futures
 from datetime import datetime, timedelta
+import hashlib
+import hmac
+import html
+import json
+import random
+import time
+import urllib.parse
+
+import extra_streamlit_components as stx
 import firebase_admin
 from firebase_admin import credentials, firestore
-import json
-import os
-import random
-import threading
-import concurrent.futures
-import extra_streamlit_components as stx
-import urllib.parse
-import html
-
-# 구글 인증 관련 라이브러리
-from google_auth_oauthlib.flow import Flow
-from google.oauth2 import id_token
 from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2 import id_token
+from google_auth_oauthlib.flow import Flow
+import requests
+import streamlit as st
 
 # 1. 사이트 기본 설정
 st.set_page_config(page_title="애니 아카이브", page_icon="🎬", layout="wide")
@@ -24,17 +25,34 @@ st.set_page_config(page_title="애니 아카이브", page_icon="🎬", layout="w
 cookie_manager = stx.CookieManager(key="anime_cookie_manager")
 all_cookies = cookie_manager.get_all()
 
+# --- 기본 이미지 (외부 placeholder 장애 대비 인라인 SVG) ---
+NO_IMG_PORTRAIT = (
+    "data:image/svg+xml;utf8,"
+    "<svg xmlns='http://www.w3.org/2000/svg' width='150' height='220' viewBox='0 0 150 220'>"
+    "<rect width='100%25' height='100%25' fill='%232a2f3a'/>"
+    "<text x='50%25' y='50%25' fill='%238c96a8' font-family='sans-serif' font-size='13' "
+    "text-anchor='middle' dominant-baseline='middle'>No Image</text></svg>"
+)
+NO_IMG_SMALL = (
+    "data:image/svg+xml;utf8,"
+    "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='80' viewBox='0 0 60 80'>"
+    "<rect width='100%25' height='100%25' fill='%232a2f3a'/>"
+    "<text x='50%25' y='50%25' fill='%238c96a8' font-family='sans-serif' font-size='9' "
+    "text-anchor='middle' dominant-baseline='middle'>No Img</text></svg>"
+)
+
 # --- UI 레이아웃 및 디자인 고정 CSS ---
-st.markdown("""
+st.markdown(
+    """
 <style>
     .main .block-container { padding-top: 2rem; }
-    .stImage > img, [data-testid="stImage"] img {
-        width: 100% !important; height: 500px !important; 
+    .main [data-testid="stImage"] img {
+        width: 100% !important; height: 500px !important;
         object-fit: cover !important; border-radius: 12px;
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
     }
     .anime-title-box {
-        margin-top: 15px !important; height: 3.5rem !important; 
+        margin-top: 15px !important; height: 3.5rem !important;
         line-height: 1.75rem !important; font-size: 1.1rem;
         font-weight: 700; overflow: hidden; display: -webkit-box;
         -webkit-line-clamp: 2; -webkit-box-orient: vertical;
@@ -129,7 +147,7 @@ st.markdown("""
     [data-testid="stSidebar"] [data-testid="stMultiSelect"] span[data-baseweb="tag"] {
         background-color: #2e67ff !important;
     }
-    
+
     [data-testid="stSidebar"] div:has(>[data-testid="stMultiSelect"]) + div:has(>[data-testid="stMultiSelect"]) span[data-baseweb="tag"] {
         background-color: #ff4b4b !important;
     }
@@ -153,7 +171,7 @@ st.markdown("""
         font-size: 0.85rem; font-weight: 600; white-space: nowrap;
         overflow: hidden; text-overflow: ellipsis; flex-grow: 1;
     }
-    
+
     [data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stExpander"] button {
         background: transparent !important;
         border: none !important;
@@ -339,22 +357,124 @@ st.markdown("""
         padding: 8px 16px !important;
     }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# 0. 글로벌 인증 저장소
+
+# 0. 글로벌 인증 저장소 (TTL 및 크기 제한 포함)
 @st.cache_resource
 def get_oauth_storage():
     return {}
 
+
 oauth_storage = get_oauth_storage()
+OAUTH_STATE_TTL_SECONDS = 600
+OAUTH_MAX_STATES = 500
+
+
+def store_oauth_verifier(state: str, code_verifier: str):
+    now = time.time()
+    expired_keys = [
+        k
+        for k, v in oauth_storage.items()
+        if not isinstance(v, tuple) or now - v[1] > OAUTH_STATE_TTL_SECONDS
+    ]
+    for k in expired_keys:
+        oauth_storage.pop(k, None)
+    if len(oauth_storage) >= OAUTH_MAX_STATES:
+        oldest_key = min(oauth_storage.items(), key=lambda item: item[1][1])[0]
+        oauth_storage.pop(oldest_key, None)
+    oauth_storage[state] = (code_verifier, now)
+
+
+def pop_oauth_verifier(state: str):
+    entry = oauth_storage.pop(state, None)
+    if not entry:
+        return None
+    if isinstance(entry, tuple):
+        verifier, created_at = entry
+        if time.time() - created_at > OAUTH_STATE_TTL_SECONDS:
+            return None
+        return verifier
+    return entry
+
+
+# --- 세션 쿠키 서명/검증 (쿠키 위조 방지) ---
+@st.cache_resource
+def get_session_secret_key() -> bytes:
+    if "session_secret" in st.secrets and st.secrets["session_secret"]:
+        return str(st.secrets["session_secret"]).encode("utf-8")
+    if "google_oauth" in st.secrets and st.secrets["google_oauth"].get("client_secret"):
+        raw = f"anime-archive-cookie::{st.secrets['google_oauth']['client_secret']}".encode("utf-8")
+        return hashlib.sha256(raw).digest()
+    return hashlib.sha256(str(random.getrandbits(256)).encode("utf-8")).digest()
+
+
+def sign_session_payload(user_info: dict) -> str:
+    payload_dict = {
+        "email": user_info.get("email"),
+        "name": user_info.get("name"),
+        "picture": user_info.get("picture"),
+        "exp": int((datetime.now() + timedelta(days=30)).timestamp()),
+    }
+    payload_bytes = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    sig = hmac.new(get_session_secret_key(), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{payload_b64}.{sig_b64}"
+
+
+def verify_session_payload(token):
+    if not token or not isinstance(token, str) or "." not in token:
+        return None
+    try:
+        payload_b64, sig_b64 = token.rsplit(".", 1)
+        expected_sig = hmac.new(
+            get_session_secret_key(), payload_b64.encode("ascii"), hashlib.sha256
+        ).digest()
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected_b64):
+            return None
+
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict) or not payload.get("email"):
+            return None
+        if int(payload.get("exp", 0)) < int(datetime.now().timestamp()):
+            return None
+        return {
+            "email": payload["email"],
+            "name": payload.get("name", ""),
+            "picture": payload.get("picture", ""),
+        }
+    except Exception:
+        return None
+
 
 # --- 글로벌 상수 ---
 KO_GENRE_MAP = {
-    "Action": "액션", "Adventure": "모험", "Comedy": "코미디", "Drama": "드라마", "Ecchi": "에치",
-    "Fantasy": "판타지", "Horror": "공포", "Mahou Shoujo": "마법소녀", "Mecha": "메카", 
-    "Music": "음악", "Mystery": "미스터리", "Psychological": "심리", "Romance": "로맨스", 
-    "Sci-Fi": "SF", "Slice of Life": "일상", "Sports": "스포츠", "Supernatural": "초자연", "Thriller": "스릴러"
+    "Action": "액션",
+    "Adventure": "모험",
+    "Comedy": "코미디",
+    "Drama": "드라마",
+    "Ecchi": "에치",
+    "Fantasy": "판타지",
+    "Horror": "공포",
+    "Mahou Shoujo": "마법소녀",
+    "Mecha": "메카",
+    "Music": "음악",
+    "Mystery": "미스터리",
+    "Psychological": "심리",
+    "Romance": "로맨스",
+    "Sci-Fi": "SF",
+    "Slice of Life": "일상",
+    "Sports": "스포츠",
+    "Supernatural": "초자연",
+    "Thriller": "스릴러",
 }
+
+GENRE_KO_TO_EN = {v: k for k, v in KO_GENRE_MAP.items()}
 
 DEFAULT_PLATFORMS = {
     "라프텔 (Laftel)": "https://laftel.net/search?keyword={query}",
@@ -364,22 +484,95 @@ DEFAULT_PLATFORMS = {
     "넷플릭스": "https://www.netflix.com/search?q={query}",
     "유튜브 (PV/OST)": "https://www.youtube.com/results?search_query={query}+애니",
     "나무위키": "https://namu.wiki/w/{query}",
-    "구글 검색": "https://www.google.com/search?q={query}+애니"
+    "구글 검색": "https://www.google.com/search?q={query}+애니",
 }
+
+SEASON_LABELS = ["전체", "1분기", "2분기", "3분기", "4분기"]
+SEASON_VALUES = [None, "WINTER", "SPRING", "SUMMER", "FALL"]
+SEASON_MAP = dict(zip(SEASON_LABELS, SEASON_VALUES))
+WATCH_OPTIONS = ["전체", "본 작품만", "볼 작품만", "안 본 작품만"]
+SEARCH_TYPES = ["제목", "성우", "캐릭터", "제작사"]
+TYPE_PARAM_MAP = {"제목": "q", "성우": "va", "캐릭터": "char", "제작사": "studio"}
+PLACEHOLDER_MAP = {
+    "제목": "영문 또는 일문 제목",
+    "성우": "성우 이름 (영문/일문)",
+    "캐릭터": "캐릭터 이름 (영문/일문)",
+    "제작사": "예: MAPPA, Kyoto Animation",
+}
+
 
 def safe_text(val) -> str:
     return html.escape(str(val or ""))
+
+
+def is_valid_platform_url(url_template: str) -> bool:
+    if not url_template or "{query}" not in url_template:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url_template.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def clamp_rating(val, default=5.0) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return round(max(0.0, min(5.0, num)), 1)
+
+
+def sanitize_count(val, min_val=0, default=1) -> int:
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, num)
+
+
+def get_watch_at_sort_key(entry: dict) -> datetime:
+    val = (entry or {}).get("at")
+    if val is None:
+        return datetime.min
+    if isinstance(val, str):
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=None) if dt.tzinfo else dt
+        except Exception:
+            return datetime.min
+    if hasattr(val, "tzinfo") and val.tzinfo is not None:
+        return val.replace(tzinfo=None)
+    if isinstance(val, datetime):
+        return val
+    return datetime.min
+
 
 def normalize_watched_map(raw_map):
     if not isinstance(raw_map, dict):
         return {}
     normalized = {}
     for k, v in raw_map.items():
+        if not isinstance(v, dict):
+            continue
         try:
-            normalized[int(k)] = v
+            aid = int(k)
         except (TypeError, ValueError):
             continue
+        status_val = v.get("status", "watched")
+        if status_val not in ("watched", "wish", "dropped"):
+            status_val = "watched"
+        min_count = 1 if status_val == "watched" else 0
+        normalized[aid] = {
+            "id": aid,
+            "at": v.get("at"),
+            "rating": clamp_rating(v.get("rating", 5.0 if status_val == "watched" else 0.0)),
+            "comment": str(v.get("comment", "") or ""),
+            "count": sanitize_count(v.get("count", min_count), min_val=min_count, default=min_count),
+            "status": status_val,
+        }
     return normalized
+
 
 # 2. Firebase 초기화
 @st.cache_resource
@@ -397,7 +590,7 @@ def init_firebase():
 
             if "firebase_service_account" in st.secrets:
                 sec = clean_secrets(st.secrets["firebase_service_account"])
-                
+
                 key_dict = None
                 if isinstance(sec, str):
                     key_dict = json.loads(sec, strict=False)
@@ -409,7 +602,7 @@ def init_firebase():
                         key_dict = inner
                     else:
                         key_dict = sec
-                
+
                 if key_dict:
                     cred = credentials.Certificate(key_dict)
                     firebase_admin.initialize_app(cred)
@@ -424,17 +617,20 @@ def init_firebase():
             return None
     return firestore.client()
 
+
 db = init_firebase()
 app_id = "k-anime-archive-v3"
 
-# --- DB 함수 ---
+
+# --- DB 함수 (경쟁 상태 방지 및 에러 안내 포함) ---
 @st.cache_data(ttl=600, show_spinner=False)
 def load_user_data_from_db(user_email):
-    if not db or not user_email: return {}, {}
+    if not db or not user_email:
+        return {}, {}
     try:
         user_ref = db.collection("artifacts").document(app_id).collection("users").document(user_email)
         doc = user_ref.get()
-        
+
         watched_data = {}
         preferences = {}
         if doc.exists:
@@ -443,10 +639,10 @@ def load_user_data_from_db(user_email):
             preferences = data_dict.get("preferences", {})
             if data_dict.get("migrated"):
                 return normalize_watched_map(watched_data), preferences
-        
+
         legacy_ref = user_ref.collection("watched")
         legacy_check = list(legacy_ref.limit(1).stream())
-        
+
         if legacy_check:
             legacy_docs = list(legacy_ref.stream())
             new_map = {ldoc.id: ldoc.to_dict() for ldoc in legacy_docs}
@@ -456,131 +652,164 @@ def load_user_data_from_db(user_email):
             watched_data = new_map
         else:
             user_ref.set({"migrated": True}, merge=True)
-            
+
         return normalize_watched_map(watched_data), preferences
     except Exception as e:
         err_msg = str(e)
         if "Quota exceeded" in err_msg or "ResourceExhausted" in err_msg or "429" in err_msg:
-            st.error("🚨 **데이터베이스 일일 사용 한도를 초과했습니다.**\n\nFirebase 무료 요금제의 일일 읽기 제한(50,000회)에 도달하여 데이터를 가져올 수 없습니다. **내일 오후 4~5시경**에 한도가 리셋되면 정상 이용이 가능합니다.")
+            st.error(
+                "🚨 **데이터베이스 일일 사용 한도를 초과했습니다.**\n\n"
+                "Firebase 무료 요금제의 일일 읽기 제한(50,000회)에 도달하여 데이터를 가져올 수 없습니다. "
+                "**내일 오후 4~5시경**에 한도가 리셋되면 정상 이용이 가능합니다."
+            )
             return {}, {}
         raise e
+
 
 def sync_user_data_to_session(user_email):
     watched, prefs = load_user_data_from_db(user_email)
     st.session_state.watched_list = normalize_watched_map(watched)
     if prefs:
-        if "time_unit" in prefs:
+        if "time_unit" in prefs and prefs["time_unit"] in ["일", "시간", "분", "초"]:
             st.session_state.time_unit = prefs["time_unit"]
-        if "selected_platforms" in prefs:
+        if "selected_platforms" in prefs and isinstance(prefs["selected_platforms"], list):
             st.session_state.selected_platforms = prefs["selected_platforms"]
-        if "custom_platforms" in prefs:
-            st.session_state.custom_platforms = prefs["custom_platforms"]
+        if "custom_platforms" in prefs and isinstance(prefs["custom_platforms"], dict):
+            st.session_state.custom_platforms = {
+                k: v for k, v in prefs["custom_platforms"].items() if is_valid_platform_url(str(v))
+            }
 
-def update_db(anime_id, action="add", rating=5.0, comment="", count=1, status="watched"):
-    if not db or not st.session_state.get("logged_in"): return
+
+def update_db(anime_id, action="add", rating=5.0, comment="", count=1, status="watched", at_dt=None) -> bool:
+    if not db or not st.session_state.get("logged_in"):
+        return False
     user_email = st.session_state.user_info.get("email")
     user_ref = db.collection("artifacts").document(app_id).collection("users").document(user_email)
-    
-    def run_in_thread():
-        try:
-            if action == "add":
-                user_ref.set({
+    timestamp = at_dt or datetime.now()
+
+    try:
+        if action == "add":
+            if status not in ("watched", "wish", "dropped"):
+                status = "watched"
+            user_ref.set(
+                {
                     "watched": {
                         str(anime_id): {
-                            "id": anime_id, 
-                            "at": datetime.now(), 
-                            "rating": rating,
-                            "comment": comment,
-                            "count": count,
-                            "status": status
+                            "id": int(anime_id),
+                            "at": timestamp,
+                            "rating": clamp_rating(rating),
+                            "comment": str(comment or ""),
+                            "count": sanitize_count(count, min_val=1 if status == "watched" else 0, default=1),
+                            "status": status,
                         }
                     }
-                }, merge=True)
-            else:
-                user_ref.update({
-                    f"watched.{anime_id}": firestore.DELETE_FIELD
-                })
-        except Exception: pass
+                },
+                merge=True,
+            )
+        else:
+            user_ref.update({f"watched.{int(anime_id)}": firestore.DELETE_FIELD})
+        load_user_data_from_db.clear()
+        return True
+    except Exception as e:
+        st.error(f"데이터베이스 저장 실패: {e}")
+        return False
 
-    threading.Thread(target=run_in_thread, daemon=True).start()
-    load_user_data_from_db.clear()
 
-def batch_update_db(data_dict):
-    if not db or not st.session_state.get("logged_in"): return
+def batch_update_db(data_dict) -> bool:
+    if not db or not st.session_state.get("logged_in"):
+        return False
     user_email = st.session_state.user_info.get("email")
     user_ref = db.collection("artifacts").document(app_id).collection("users").document(user_email)
-    
-    def run_in_thread():
-        try:
-            db_data = {}
-            for aid, info in data_dict.items():
-                status_val = info.get('status', 'watched')
-                if status_val not in ('watched', 'wish', 'dropped'):
-                    status_val = 'watched'
-                db_data[str(aid)] = {
-                    "id": int(aid),
-                    "at": datetime.now(),
-                    "rating": float(info.get('rating', 5.0)),
-                    "comment": str(info.get('comment', "")),
-                    "count": int(info.get('count', 1)),
-                    "status": status_val
-                }
-            user_ref.set({"watched": db_data}, merge=True)
-        except Exception: pass
 
-    threading.Thread(target=run_in_thread, daemon=True).start()
-    load_user_data_from_db.clear()
+    try:
+        db_data = {}
+        now_dt = datetime.now()
+        for aid, info in data_dict.items():
+            status_val = info.get("status", "watched")
+            if status_val not in ("watched", "wish", "dropped"):
+                status_val = "watched"
+            raw_at = info.get("at")
+            if isinstance(raw_at, str):
+                try:
+                    raw_at = datetime.fromisoformat(raw_at.replace("Z", "+00:00"))
+                except Exception:
+                    raw_at = now_dt
+            elif raw_at is None:
+                raw_at = now_dt
 
-def update_user_setting(key, value):
-    if not db or not st.session_state.get("logged_in"): return
+            db_data[str(aid)] = {
+                "id": int(aid),
+                "at": raw_at,
+                "rating": clamp_rating(info.get("rating", 5.0 if status_val == "watched" else 0.0)),
+                "comment": str(info.get("comment", "") or ""),
+                "count": sanitize_count(
+                    info.get("count", 1 if status_val == "watched" else 0),
+                    min_val=1 if status_val == "watched" else 0,
+                    default=1 if status_val == "watched" else 0,
+                ),
+                "status": status_val,
+            }
+        user_ref.set({"watched": db_data}, merge=True)
+        load_user_data_from_db.clear()
+        return True
+    except Exception as e:
+        st.error(f"일괄 저장 실패: {e}")
+        return False
+
+
+def update_user_setting(key, value) -> bool:
+    if not db or not st.session_state.get("logged_in"):
+        return False
     user_email = st.session_state.user_info.get("email")
     user_ref = db.collection("artifacts").document(app_id).collection("users").document(user_email)
-    
-    def run_in_thread():
-        try:
-            user_ref.set({"preferences": {key: value}}, merge=True)
-        except Exception: pass
 
-    threading.Thread(target=run_in_thread, daemon=True).start()
-    load_user_data_from_db.clear()
+    try:
+        user_ref.set({"preferences": {key: value}}, merge=True)
+        load_user_data_from_db.clear()
+        return True
+    except Exception as e:
+        st.error(f"설정 저장 실패: {e}")
+        return False
+
 
 # --- API 공통 요청 함수 ---
 def safe_anilist_request(query, variables, max_retries=3):
-    url = 'https://graphql.anilist.co'
+    url = "https://graphql.anilist.co"
     for i in range(max_retries):
         try:
-            res = requests.post(url, json={'query': query, 'variables': variables}, timeout=15)
+            res = requests.post(url, json={"query": query, "variables": variables}, timeout=15)
             if res.status_code == 429:
                 retry_after = int(res.headers.get("Retry-After", 1))
-                import time
                 time.sleep(retry_after + i)
                 continue
-            
+
             if res.status_code == 400:
                 try:
                     err_json = res.json()
-                    if 'errors' in err_json:
+                    if "errors" in err_json:
                         return None, f"AniList Error: {err_json['errors'][0].get('message')}"
-                except: pass
-            
+                except Exception:
+                    pass
+
             res.raise_for_status()
             res_json = res.json()
-            if 'errors' in res_json:
-                return None, res_json['errors']
-            return res_json.get('data', {}), None
+            if "errors" in res_json:
+                return None, res_json["errors"]
+            return res_json.get("data", {}), None
         except Exception as e:
             if i == max_retries - 1:
                 return None, str(e)
-            import time
             time.sleep(1 * (i + 1))
     return None, "최대 재시도 횟수를 초과했습니다."
+
 
 # --- 유틸리티 함수 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_metadata_from_api(missing_ids):
-    if not missing_ids: return {}
-    
-    query = '''
+    if not missing_ids:
+        return {}
+
+    query = """
     query ($ids: [Int]) {
       Page(page: 1, perPage: 50) {
         media(id_in: $ids, type: ANIME) {
@@ -607,48 +836,57 @@ def fetch_metadata_from_api(missing_ids):
         }
       }
     }
-    '''
-    
+    """
+
     def fetch_chunk(chunk):
         chunk_data = {}
-        data, errors = safe_anilist_request(query, {'ids': chunk})
+        data, _errors = safe_anilist_request(query, {"ids": list(chunk)})
         if data:
-            for m in data.get('Page', {}).get('media', []):
-                chunk_data[int(m['id'])] = {
-                    'title': m.get('title', {}),
-                    'episodes': m.get('episodes') or 0,
-                    'duration': m.get('duration') or 0,
-                    'genres': m.get('genres', []),
-                    'season': m.get('season'),
-                    'seasonYear': m.get('seasonYear'),
-                    'format': m.get('format'),
-                    'studios': m.get('studios', {}).get('nodes', []),
-                    'relations': m.get('relations', {}).get('edges', [])
+            for m in data.get("Page", {}).get("media", []):
+                chunk_data[int(m["id"])] = {
+                    "title": m.get("title", {}),
+                    "episodes": m.get("episodes") or 0,
+                    "duration": m.get("duration") or 0,
+                    "genres": m.get("genres", []),
+                    "season": m.get("season"),
+                    "seasonYear": m.get("seasonYear"),
+                    "format": m.get("format"),
+                    "studios": m.get("studios", {}).get("nodes", []),
+                    "relations": m.get("relations", {}).get("edges", []),
                 }
         return chunk_data
 
     results = {}
-    chunks = [missing_ids[i:i+50] for i in range(0, len(missing_ids), 50)]
+    chunks = [missing_ids[i : i + 50] for i in range(0, len(missing_ids), 50)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         future_to_chunk = {executor.submit(fetch_chunk, chunk): chunk for chunk in chunks}
         for future in concurrent.futures.as_completed(future_to_chunk):
             results.update(future.result())
     return results
 
+
 def get_watched_metadata(ids, p_bar_container=None):
-    if not ids: return {}
+    if not ids:
+        return {}
     if "metadata_storage" not in st.session_state:
         st.session_state.metadata_storage = {}
-        
+
     clean_ids = list(set(int(x) for x in ids))
-    missing_ids = [i for i in clean_ids if i not in st.session_state.metadata_storage or 'seasonYear' not in st.session_state.metadata_storage[i]]
-    
+    missing_ids = [
+        i
+        for i in clean_ids
+        if i not in st.session_state.metadata_storage
+        or "seasonYear" not in st.session_state.metadata_storage[i]
+    ]
+
     if missing_ids:
-        chunks = [missing_ids[i:i+50] for i in range(0, len(missing_ids), 50)]
+        chunks = [missing_ids[i : i + 50] for i in range(0, len(missing_ids), 50)]
         total_chunks = len(chunks)
-        
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            future_to_chunk = {executor.submit(fetch_metadata_from_api, tuple(chunk)): chunk for chunk in chunks}
+            future_to_chunk = {
+                executor.submit(fetch_metadata_from_api, tuple(chunk)): chunk for chunk in chunks
+            }
             completed = 0
             for future in concurrent.futures.as_completed(future_to_chunk):
                 try:
@@ -658,16 +896,19 @@ def get_watched_metadata(ids, p_bar_container=None):
                     if p_bar_container:
                         progress = completed / total_chunks
                         p_bar_container.progress(progress, f"분석 중... ({completed}/{total_chunks})")
-                except: pass
-            
+                except Exception:
+                    pass
+
     return {i: st.session_state.metadata_storage[i] for i in clean_ids if i in st.session_state.metadata_storage}
 
-# --- 성우 검색 시 매칭되는 성우들의 전체 출연작을 최대 500개까지 대량 조회 ---
+
+# --- 성우 검색 시 매칭되는 성우들의 전체 출연작 조회 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_va_groups(va_name):
-    if not va_name: return []
-    
-    staff_search_query = '''
+    if not va_name:
+        return []
+
+    staff_search_query = """
     query ($va: String) {
       Page (page: 1, perPage: 4) {
         staff (search: $va) {
@@ -677,15 +918,15 @@ def fetch_va_groups(va_name):
         }
       }
     }
-    '''
-    
-    data, errors = safe_anilist_request(staff_search_query, {'va': va_name})
-    if not data or not data.get('Page', {}).get('staff'):
+    """
+
+    data, _errors = safe_anilist_request(staff_search_query, {"va": va_name})
+    if not data or not data.get("Page", {}).get("staff"):
         return []
-        
-    staff_list = data['Page']['staff']
-    
-    media_query = '''
+
+    staff_list = data["Page"]["staff"]
+
+    media_query = """
     query ($id: Int, $page: Int) {
       Staff (id: $id) {
         characterMedia (page: $page, perPage: 50, sort: POPULARITY_DESC) {
@@ -719,91 +960,99 @@ def fetch_va_groups(va_name):
         }
       }
     }
-    '''
-    
+    """
+
     def fetch_all_roles_for_staff(staff):
-        s_id = staff['id']
+        s_id = staff["id"]
         seen_char_ids = set()
         roles = []
         page = 1
-        
+
         while page <= 10:
-            res_data, res_err = safe_anilist_request(media_query, {'id': s_id, 'page': page})
-            if not res_data or not res_data.get('Staff'):
+            res_data, _res_err = safe_anilist_request(media_query, {"id": s_id, "page": page})
+            if not res_data or not res_data.get("Staff"):
                 break
-                
-            char_media = res_data['Staff'].get('characterMedia', {})
-            edges = char_media.get('edges') or []
+
+            char_media = res_data["Staff"].get("characterMedia", {})
+            edges = char_media.get("edges") or []
             if not edges:
                 break
-                
+
             for e in edges:
                 if not isinstance(e, dict):
                     continue
-                node = e.get('node')
+                node = e.get("node")
                 if not isinstance(node, dict):
                     continue
-                chars = [c for c in (e.get('characters') or []) if isinstance(c, dict)]
-                media_id = node.get('id')
-                
-                if node.get('type') == 'ANIME' and node.get('format') != 'MUSIC' and media_id and chars:
+                chars = [c for c in (e.get("characters") or []) if isinstance(c, dict)]
+                media_id = node.get("id")
+
+                if node.get("type") == "ANIME" and node.get("format") != "MUSIC" and media_id and chars:
                     char_info = chars[0]
-                    char_id = char_info.get('id')
-                    
+                    char_id = char_info.get("id")
+
                     if char_id and char_id not in seen_char_ids:
                         seen_char_ids.add(char_id)
-                        roles.append({
-                            "anime_id": media_id,
-                            "anime_title": node.get('title', {}).get('native') or node.get('title', {}).get('romaji') or "Unknown",
-                            "anime_cover": node.get('coverImage', {}).get('large') or "https://via.placeholder.com/60x80?text=No+Image",
-                            "season": node.get('season'),
-                            "seasonYear": node.get('seasonYear'),
-                            "genres": node.get('genres') or [],
-                            "isAdult": node.get('isAdult', False),
-                            "averageScore": node.get('averageScore') or 0,
-                            "popularity": node.get('popularity') or 0,
-                            "startDate": node.get('startDate') or {},
-                            "format": node.get('format'),
-                            "studios": node.get('studios', {}).get('nodes', []),
-                            "char_id": char_id,
-                            "char_name": char_info.get('name', {}).get('native') or char_info.get('name', {}).get('full') or "Unknown",
-                            "char_img": char_info.get('image', {}).get('large') or char_info.get('image', {}).get('medium') or "https://via.placeholder.com/150x220?text=NO+IMAGE"
-                        })
-            
-            if not char_media.get('pageInfo', {}).get('hasNextPage', False):
+                        roles.append(
+                            {
+                                "anime_id": media_id,
+                                "anime_title": node.get("title", {}).get("native")
+                                or node.get("title", {}).get("romaji")
+                                or "Unknown",
+                                "anime_cover": node.get("coverImage", {}).get("large") or NO_IMG_SMALL,
+                                "season": node.get("season"),
+                                "seasonYear": node.get("seasonYear"),
+                                "genres": node.get("genres") or [],
+                                "isAdult": node.get("isAdult", False),
+                                "averageScore": node.get("averageScore") or 0,
+                                "popularity": node.get("popularity") or 0,
+                                "startDate": node.get("startDate") or {},
+                                "format": node.get("format"),
+                                "studios": node.get("studios", {}).get("nodes", []),
+                                "char_id": char_id,
+                                "char_name": char_info.get("name", {}).get("native")
+                                or char_info.get("name", {}).get("full")
+                                or "Unknown",
+                                "char_img": char_info.get("image", {}).get("large")
+                                or char_info.get("image", {}).get("medium")
+                                or NO_IMG_PORTRAIT,
+                            }
+                        )
+
+            if not char_media.get("pageInfo", {}).get("hasNextPage", False):
                 break
             page += 1
-            
+
         return {
-            "staff_id": staff['id'],
-            "name_full": staff.get('name', {}).get('full') or "Unknown",
-            "name_native": staff.get('name', {}).get('native') or "",
-            "staff_image": staff.get('image', {}).get('large') or staff.get('image', {}).get('medium') or "",
-            "roles": roles
+            "staff_id": staff["id"],
+            "name_full": staff.get("name", {}).get("full") or "Unknown",
+            "name_native": staff.get("name", {}).get("native") or "",
+            "staff_image": staff.get("image", {}).get("large") or staff.get("image", {}).get("medium") or "",
+            "roles": roles,
         }
-    
+
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         futures = [executor.submit(fetch_all_roles_for_staff, st_item) for st_item in staff_list]
         for f in futures:
             res = f.result()
-            if res and res['roles']:
+            if res and res["roles"]:
                 results.append(res)
-                
+
     return results
+
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_character_va_name(character_id, anime_id):
     if not character_id or not anime_id:
         return ""
-    query = '''
-    query ($id: Int) {
+    query = """
+    query ($id: Int, $page: Int) {
       Media (id: $id) {
-        characters (perPage: 50) {
+        characters (page: $page, perPage: 50, sort: [ROLE, FAVOURITES_DESC]) {
+          pageInfo { hasNextPage }
           edges {
-            node {
-              id
-            }
+            node { id }
             voiceActors (language: JAPANESE) {
               name { full native }
             }
@@ -811,26 +1060,33 @@ def get_character_va_name(character_id, anime_id):
         }
       }
     }
-    '''
-    data, errors = safe_anilist_request(query, {'id': int(anime_id)})
-    if not data:
-        return ""
-    edges = data.get('Media', {}).get('characters', {}).get('edges') or []
-    for edge in edges:
-        node = edge.get('node') or {}
-        if node.get('id') == int(character_id):
-            vas = edge.get('voiceActors') or []
-            if vas:
-                va_info = vas[0].get('name') or {}
-                return va_info.get('full') or va_info.get('native') or ""
+    """
+    for page in range(1, 5):
+        data, _errors = safe_anilist_request(query, {"id": int(anime_id), "page": page})
+        if not data:
+            return ""
+        chars_conn = data.get("Media", {}).get("characters", {})
+        edges = chars_conn.get("edges") or []
+        for edge in edges:
+            node = edge.get("node") or {}
+            if node.get("id") == int(character_id):
+                vas = edge.get("voiceActors") or []
+                if vas:
+                    va_info = vas[0].get("name") or {}
+                    return va_info.get("full") or va_info.get("native") or ""
+                return ""
+        if not chars_conn.get("pageInfo", {}).get("hasNextPage", False):
+            break
     return ""
+
 
 # --- 캐릭터 이름 검색 시 해당 캐릭터의 출연 작품을 조회하는 함수 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_character_groups(character_name):
-    if not character_name: return []
+    if not character_name:
+        return []
 
-    character_search_query = '''
+    character_search_query = """
     query ($name: String) {
       Page(page: 1, perPage: 8) {
         characters(search: $name, sort: SEARCH_MATCH) {
@@ -840,12 +1096,12 @@ def fetch_character_groups(character_name):
         }
       }
     }
-    '''
-    data, errors = safe_anilist_request(character_search_query, {'name': character_name})
-    if not data or not data.get('Page', {}).get('characters'):
+    """
+    data, _errors = safe_anilist_request(character_search_query, {"name": character_name})
+    if not data or not data.get("Page", {}).get("characters"):
         return []
 
-    media_query = '''
+    media_query = """
     query ($id: Int, $page: Int) {
       Character(id: $id) {
         media(page: $page, perPage: 50, sort: POPULARITY_DESC, type: ANIME) {
@@ -867,51 +1123,69 @@ def fetch_character_groups(character_name):
         }
       }
     }
-    '''
+    """
     results = []
-    for character in data['Page']['characters']:
+    for character in data["Page"]["characters"]:
         roles = []
         for page in range(1, 11):
-            media_data, media_errors = safe_anilist_request(media_query, {'id': character['id'], 'page': page})
-            if not media_data or not media_data.get('Character'):
+            media_data, _media_errors = safe_anilist_request(
+                media_query, {"id": character["id"], "page": page}
+            )
+            if not media_data or not media_data.get("Character"):
                 break
-            media_result = media_data['Character'].get('media') or {}
-            for anime in media_result.get('nodes') or []:
-                if anime.get('format') == 'MUSIC':
+            media_result = media_data["Character"].get("media") or {}
+            for anime in media_result.get("nodes") or []:
+                if anime.get("format") == "MUSIC":
                     continue
-                roles.append({
-                    'anime_id': anime['id'],
-                    'anime_title': anime.get('title', {}).get('native') or anime.get('title', {}).get('romaji') or 'Unknown',
-                    'anime_cover': anime.get('coverImage', {}).get('large') or anime.get('coverImage', {}).get('extraLarge') or 'https://via.placeholder.com/60x80?text=No+Image',
-                    'char_img': character.get('image', {}).get('large') or character.get('image', {}).get('medium') or 'https://via.placeholder.com/150x220?text=NO+IMAGE',
-                    'char_name': character.get('name', {}).get('native') or character.get('name', {}).get('full') or 'Unknown',
-                    'season': anime.get('season'),
-                    'seasonYear': anime.get('seasonYear'),
-                    'genres': anime.get('genres') or [],
-                    'isAdult': anime.get('isAdult', False),
-                    'averageScore': anime.get('averageScore') or 0,
-                    'popularity': anime.get('popularity') or 0,
-                    'startDate': anime.get('startDate') or {},
-                    'format': anime.get('format'),
-                })
-            if not media_result.get('pageInfo', {}).get('hasNextPage'):
+                roles.append(
+                    {
+                        "anime_id": anime["id"],
+                        "anime_title": anime.get("title", {}).get("native")
+                        or anime.get("title", {}).get("romaji")
+                        or "Unknown",
+                        "anime_cover": anime.get("coverImage", {}).get("large")
+                        or anime.get("coverImage", {}).get("extraLarge")
+                        or NO_IMG_SMALL,
+                        "char_img": character.get("image", {}).get("large")
+                        or character.get("image", {}).get("medium")
+                        or NO_IMG_PORTRAIT,
+                        "char_name": character.get("name", {}).get("native")
+                        or character.get("name", {}).get("full")
+                        or "Unknown",
+                        "season": anime.get("season"),
+                        "seasonYear": anime.get("seasonYear"),
+                        "genres": anime.get("genres") or [],
+                        "isAdult": anime.get("isAdult", False),
+                        "averageScore": anime.get("averageScore") or 0,
+                        "popularity": anime.get("popularity") or 0,
+                        "startDate": anime.get("startDate") or {},
+                        "format": anime.get("format"),
+                    }
+                )
+            if not media_result.get("pageInfo", {}).get("hasNextPage"):
                 break
         if roles:
-            results.append({
-                'character_id': character['id'],
-                'name_full': character.get('name', {}).get('full') or 'Unknown',
-                'name_native': character.get('name', {}).get('native') or '',
-                'character_image': character.get('image', {}).get('large') or character.get('image', {}).get('medium') or '',
-                'roles': roles
-            })
+            results.append(
+                {
+                    "character_id": character["id"],
+                    "name_full": character.get("name", {}).get("full") or "Unknown",
+                    "name_native": character.get("name", {}).get("native") or "",
+                    "character_image": character.get("image", {}).get("large")
+                    or character.get("image", {}).get("medium")
+                    or "",
+                    "roles": roles,
+                }
+            )
     return results
+
 
 # --- 제작사 검색 시 제작사의 모든 작품을 한 번에 가져오는 전용 함수 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_studio_media(studio_name, max_items=250):
-    if not studio_name: return []
-    
-    query = '''
+    if not studio_name:
+        return []
+
+    query = """
     query ($studio: String, $page: Int) {
       Studio (search: $studio) {
         id
@@ -944,39 +1218,40 @@ def fetch_studio_media(studio_name, max_items=250):
         }
       }
     }
-    '''
-    
+    """
+
     all_media = []
     seen_ids = set()
     current_page = 1
-    
+
     while current_page <= 6:
-        data, errors = safe_anilist_request(query, {'studio': studio_name, 'page': current_page})
-        if not data or not data.get('Studio'):
+        data, _errors = safe_anilist_request(query, {"studio": studio_name, "page": current_page})
+        if not data or not data.get("Studio"):
             break
-            
-        media_container = data['Studio'].get('media', {})
-        nodes = media_container.get('nodes') or []
+
+        media_container = data["Studio"].get("media", {})
+        nodes = media_container.get("nodes") or []
         if not nodes:
             break
-            
+
         for m in nodes:
-            if m.get('format') != 'MUSIC' and m['id'] not in seen_ids:
-                seen_ids.add(m['id'])
+            if m.get("format") != "MUSIC" and m["id"] not in seen_ids:
+                seen_ids.add(m["id"])
                 all_media.append(m)
-                
-        has_next = media_container.get('pageInfo', {}).get('hasNextPage', False)
+
+        has_next = media_container.get("pageInfo", {}).get("hasNextPage", False)
         if not has_next or len(all_media) >= max_items:
             break
-            
+
         current_page += 1
-        
+
     return all_media
+
 
 # --- 상세 팝업 전용 캐릭터 & 성우 정보 조회 ---
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_anime_characters(anime_id):
-    query = '''
+    query = """
     query ($id: Int) {
       Media (id: $id) {
         characters (sort: ROLE, perPage: 18) {
@@ -995,11 +1270,12 @@ def fetch_anime_characters(anime_id):
         }
       }
     }
-    '''
-    data, errors = safe_anilist_request(query, {'id': anime_id})
+    """
+    data, _errors = safe_anilist_request(query, {"id": anime_id})
     if data:
-        return data.get('Media', {}).get('characters', {}).get('edges', [])
+        return data.get("Media", {}).get("characters", {}).get("edges", [])
     return []
+
 
 # 3. 구글 OAuth 설정 함수
 def get_google_auth_flow():
@@ -1007,19 +1283,23 @@ def get_google_auth_flow():
         if "google_oauth" not in st.secrets:
             st.error("설정 오류: secrets.toml 파일에 [google_oauth] 섹션이 없습니다.")
             return None
-            
+
         client_config = {
             "web": {
                 "client_id": st.secrets["google_oauth"]["client_id"].strip(),
                 "client_secret": st.secrets["google_oauth"]["client_secret"].strip(),
                 "auth_uri": "https://accounts.google.com/o/oauth2/auth",
                 "token_uri": "https://oauth2.googleapis.com/token",
-                "redirect_uris": [st.secrets["google_oauth"]["redirect_uri"].strip()]
+                "redirect_uris": [st.secrets["google_oauth"]["redirect_uri"].strip()],
             }
         }
         flow = Flow.from_client_config(
             client_config,
-            scopes=["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"]
+            scopes=[
+                "openid",
+                "https://www.googleapis.com/auth/userinfo.email",
+                "https://www.googleapis.com/auth/userinfo.profile",
+            ],
         )
         flow.redirect_uri = st.secrets["google_oauth"]["redirect_uri"].strip()
         return flow
@@ -1027,42 +1307,66 @@ def get_google_auth_flow():
         st.error(f"구글 설정 읽기 오류: {e}")
         return None
 
+
+def get_or_create_google_auth_url():
+    flow = get_google_auth_flow()
+    if not flow:
+        return None
+    if "google_auth_url" not in st.session_state or st.session_state.get("code_verifier") is None:
+        auth_url, state = flow.authorization_url(prompt="consent", access_type="offline")
+        st.session_state.google_auth_url = auth_url
+        st.session_state.code_verifier = flow.code_verifier
+        store_oauth_verifier(state, flow.code_verifier)
+    return st.session_state.google_auth_url
+
+
 # 4. 세션 상태 초기화
-if 'logged_in' not in st.session_state:
+if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.user_info = None
     st.session_state.watched_list = None
     st.session_state.auth_checked = False
     st.session_state.logout_clicked = False
 
-if 'all_media' not in st.session_state: st.session_state.all_media = []
-if 'random_media' not in st.session_state: st.session_state.random_media = None
-if 'is_random_mode' not in st.session_state: st.session_state.is_random_mode = False
-if 'page' not in st.session_state: st.session_state.page = 1
-if 'api_page' not in st.session_state: st.session_state.api_page = 1
-if 'has_next' not in st.session_state: st.session_state.has_next = True
-if 'last_filters' not in st.session_state: st.session_state.last_filters = {}
-if 'sort_by' not in st.session_state: st.session_state.sort_by = "인기도순"
-if 'total_pages' not in st.session_state: st.session_state.total_pages = 1
-if 'action_cnt' not in st.session_state: st.session_state.action_cnt = 0
-if 'genre_filter' not in st.session_state: st.session_state.genre_filter = []
-if 'genre_to_add' not in st.session_state: st.session_state.genre_to_add = None
-if 'studio_filter' not in st.session_state: st.session_state.studio_filter = ""
-if 'time_unit' not in st.session_state: st.session_state.time_unit = "시간"
-if 'selected_platforms' not in st.session_state: st.session_state.selected_platforms = ["유튜브 (PV/OST)", "구글 검색"]
-if 'custom_platforms' not in st.session_state: st.session_state.custom_platforms = {}
-if 'pending_title_search' not in st.session_state: st.session_state.pending_title_search = None
+if "all_media" not in st.session_state:
+    st.session_state.all_media = []
+if "random_media" not in st.session_state:
+    st.session_state.random_media = None
+if "is_random_mode" not in st.session_state:
+    st.session_state.is_random_mode = False
+if "page" not in st.session_state:
+    st.session_state.page = 1
+if "api_page" not in st.session_state:
+    st.session_state.api_page = 1
+if "has_next" not in st.session_state:
+    st.session_state.has_next = True
+if "last_filters" not in st.session_state:
+    st.session_state.last_filters = {}
+if "sort_by" not in st.session_state:
+    url_sort = st.query_params.get("sort", "인기도순")
+    valid_initial_sorts = ["인기도순", "평점순", "방영일순", "내 평점순", "시청 순서순"]
+    st.session_state.sort_by = url_sort if url_sort in valid_initial_sorts else "인기도순"
+if "total_pages" not in st.session_state:
+    st.session_state.total_pages = 1
+if "action_cnt" not in st.session_state:
+    st.session_state.action_cnt = 0
+if "genre_filter" not in st.session_state:
+    st.session_state.genre_filter = []
+if "time_unit" not in st.session_state:
+    st.session_state.time_unit = "시간"
+if "selected_platforms" not in st.session_state:
+    st.session_state.selected_platforms = ["유튜브 (PV/OST)", "구글 검색"]
+if "custom_platforms" not in st.session_state:
+    st.session_state.custom_platforms = {}
+if "pending_title_search" not in st.session_state:
+    st.session_state.pending_title_search = None
+if "pending_filter_updates" not in st.session_state:
+    st.session_state.pending_filter_updates = None
 
-if st.session_state.genre_to_add:
-    new_g = st.session_state.genre_to_add
-    current_g_str = st.query_params.get("genres", "")
-    current_g = [g for g in current_g_str.split(",") if g] if current_g_str else []
-    if new_g not in current_g:
-        current_g.append(new_g)
-        st.query_params["genres"] = ",".join(current_g)
-    st.session_state.genre_to_add = None
 
 def run_auth_shield():
+    user_key = "anime_user_session"
+
     if st.query_params.get("logout") == "true":
         redundant_params = ["state", "code", "scope", "authuser", "prompt", "iss"]
         changed = False
@@ -1074,223 +1378,265 @@ def run_auth_shield():
             st.rerun()
         return False
 
-    if st.session_state.get('logged_in'):
+    if st.session_state.get("logged_in"):
         if "code" in st.query_params or "state" in st.query_params:
-            st.query_params.clear()
+            for p in ["code", "state", "scope", "authuser", "prompt", "iss"]:
+                if p in st.query_params:
+                    del st.query_params[p]
         return True
-    
+
     auth_code = st.query_params.get("code")
     auth_state = st.query_params.get("state")
-    
+
     if auth_code and auth_state:
-        code_verifier = oauth_storage.pop(auth_state, None)
+        code_verifier = pop_oauth_verifier(auth_state)
         if code_verifier:
             try:
                 flow = get_google_auth_flow()
                 if flow:
                     flow.fetch_token(code=auth_code, code_verifier=code_verifier)
-                    credentials = flow.credentials
+                    creds = flow.credentials
                     id_info = id_token.verify_oauth2_token(
-                        credentials.id_token, GoogleRequest(), flow.client_config['client_id']
+                        creds.id_token, GoogleRequest(), flow.client_config["client_id"]
                     )
                     picture_url = id_info.get("picture")
                     if picture_url and "=s96-c" in picture_url:
                         picture_url = picture_url.replace("=s96-c", "=s500-c")
-                    user_info = {"email": id_info.get("email"), "name": id_info.get("name"), "picture": picture_url}
-                    
+                    user_info = {
+                        "email": id_info.get("email"),
+                        "name": id_info.get("name"),
+                        "picture": picture_url,
+                    }
+
                     st.session_state.user_info = user_info
                     st.session_state.logged_in = True
-                    
-                    user_key = "anime_user_session"
+                    st.session_state.pop("google_auth_url", None)
+                    st.session_state.pop("code_verifier", None)
+
+                    signed_token = sign_session_payload(user_info)
                     expires = datetime.now() + timedelta(days=30)
-                    cookie_manager.set(user_key, user_info, expires_at=expires, key="save_user_cookie")
-                    
-                    user_info_json = json.dumps(user_info, ensure_ascii=False)
-                    encoded_val = urllib.parse.quote(user_info_json)
-                    st.components.v1.html(f"""
-                        <script>
-                            const val = "{encoded_val}";
-                            const exp = "{expires.strftime('%a, %d %b %Y %H:%M:%S GMT')}";
-                            document.cookie = "{user_key}=" + val + "; path=/; expires=" + exp + "; SameSite=Lax";
-                        </script>
-                    """, height=0)
-                    
+                    cookie_manager.set(user_key, signed_token, expires_at=expires, key="save_user_cookie")
+
                     sync_user_data_to_session(user_info["email"])
-                    st.query_params.clear()
+                    for p in ["code", "state", "scope", "authuser", "prompt", "iss", "logout"]:
+                        if p in st.query_params:
+                            del st.query_params[p]
                     st.rerun()
-            except Exception: st.query_params.clear()
+            except Exception:
+                st.query_params.clear()
         else:
             st.query_params.clear()
             st.rerun()
-        
-    user_key = "anime_user_session"
+
     if all_cookies is None:
         return False
-        
+
     cookie_val = all_cookies.get(user_key)
     if cookie_val:
-        try:
-            import base64
-            user_info = None
-            if isinstance(cookie_val, dict):
-                user_info = cookie_val
-            else:
-                try:
-                    decoded = urllib.parse.unquote(cookie_val)
-                    user_info = json.loads(decoded)
-                except:
-                    try:
-                        decoded = base64.b64decode(cookie_val).decode('utf-8')
-                        user_info = json.loads(decoded)
-                    except:
-                        user_info = json.loads(cookie_val)
-            
-            if user_info and isinstance(user_info, dict) and "email" in user_info:
-                st.session_state.user_info = user_info
-                st.session_state.logged_in = True
-                if st.session_state.watched_list is None:
-                    sync_user_data_to_session(user_info["email"])
-                st.rerun()
-        except: pass
+        verified_user = verify_session_payload(cookie_val)
+        if verified_user:
+            st.session_state.user_info = verified_user
+            st.session_state.logged_in = True
+            if st.session_state.watched_list is None:
+                sync_user_data_to_session(verified_user["email"])
+            st.rerun()
+        else:
+            # 서명 불일치·만료·구버전 비서명 쿠키 제거
+            try:
+                cookie_manager.delete(user_key)
+            except Exception:
+                pass
     return False
+
 
 run_auth_shield()
 
 MAX_SAFE_PAGE = 200
 
+
 # 6. API 호출 (캐싱)
 @st.cache_data(ttl=3600)
-def fetch_anime(page, sort, year=None, season=None, genres=None, ex_genres=None, search=None, ids=None, exclude_ids=None, include_adult=False, per_page=24, show_error=True):
+def fetch_anime(
+    page,
+    sort,
+    year=None,
+    season=None,
+    genres=None,
+    ex_genres=None,
+    search=None,
+    ids=None,
+    exclude_ids=None,
+    include_adult=False,
+    per_page=24,
+    show_error=True,
+):
     if page * per_page > 4800:
         return None
-    
+
     media_fields = """
     id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format genres
     studios(isMain: true) { nodes { id name } }
     """
-    
+
     if isinstance(sort, str):
         sort = [sort]
-        
-    base_vars = {'p': page, 'sort': sort}
-    if year: base_vars['y'] = year
-    if season: base_vars['s'] = season
-    if genres: base_vars['g'] = genres
-    if ex_genres: base_vars['eg'] = ex_genres
-    if search: base_vars['q'] = search
-    if ids is not None: base_vars['ids'] = ids
-    if exclude_ids is not None: base_vars['ex_ids'] = exclude_ids
 
-    def build_query(is_adult_filter):
-        return f'''
-        query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int]) {{
-          Page(page: $p, perPage: {per_page}) {{
-            pageInfo {{ lastPage hasNextPage }}
-            media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg, isAdult: {is_adult_filter}) {{
-              {media_fields}
-            }}
-          }}
+    base_vars = {"p": page, "sort": sort}
+    if year:
+        base_vars["y"] = year
+    if season:
+        base_vars["s"] = season
+    if genres:
+        base_vars["g"] = genres
+    if ex_genres:
+        base_vars["eg"] = ex_genres
+    if search:
+        base_vars["q"] = search
+    if ids is not None:
+        base_vars["ids"] = ids
+    if exclude_ids is not None:
+        base_vars["ex_ids"] = exclude_ids
+
+    # include_adult=True일 때는 isAdult 인자를 생략해 단일 페이지네이션으로 일반+성인물을 정확히 조회
+    adult_clause = "" if include_adult else ", isAdult: false"
+    query = f"""
+    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int]) {{
+      Page(page: $p, perPage: {per_page}) {{
+        pageInfo {{ lastPage hasNextPage }}
+        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg{adult_clause}) {{
+          {media_fields}
         }}
-        '''
-
-    def make_request(is_adult):
-        data, errors = safe_anilist_request(build_query("true" if is_adult else "false"), base_vars)
-        if errors:
-            return None, errors
-        return data.get('Page'), None
+      }}
+    }}
+    """
 
     try:
-        if not include_adult:
-            data, errors = make_request(False)
-            if errors:
-                if show_error: st.error(f"API Error: {errors}")
-                return None
-            return data
-        else:
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future_normal = executor.submit(make_request, False)
-                future_adult = executor.submit(make_request, True)
-                
-                d_normal, e_normal = future_normal.result()
-                d_adult, e_adult = future_adult.result()
-            
-            if e_normal and e_adult:
-                if show_error: st.error(f"API Error: {e_normal}")
-                return None
-                
-            d_normal = d_normal or {}
-            d_adult = d_adult or {}
-            
-            combined_media = d_normal.get('media', []) + d_adult.get('media', [])
-            
-            if "POPULARITY_DESC" in sort:
-                combined_media.sort(key=lambda x: x.get('popularity', 0), reverse=True)
-            elif "SCORE_DESC" in sort:
-                combined_media.sort(key=lambda x: x.get('averageScore', 0) or 0, reverse=True)
-            elif "START_DATE_DESC" in sort:
-                combined_media.sort(key=lambda x: (
-                    x.get('startDate', {}).get('year') or 0,
-                    x.get('startDate', {}).get('month') or 0,
-                    x.get('startDate', {}).get('day') or 0
-                ), reverse=True)
-            elif "TITLE_DESC" in sort:
-                combined_media.sort(key=lambda x: (x['title']['native'] or x['title']['romaji'] or ""), reverse=True)
-            
-            return {
-                "pageInfo": {
-                    "lastPage": max(d_normal.get('pageInfo', {}).get('lastPage', 1), d_adult.get('pageInfo', {}).get('lastPage', 1)),
-                    "hasNextPage": d_normal.get('pageInfo', {}).get('hasNextPage', False) or d_adult.get('pageInfo', {}).get('hasNextPage', False)
-                },
-                "media": combined_media[:per_page]
-            }
+        data, errors = safe_anilist_request(query, base_vars)
+        if errors:
+            if show_error:
+                st.error(f"API Error: {errors}")
+            return None
+        return data.get("Page")
     except Exception as e:
-        if show_error: st.error(f"Fetch Error: {e}")
+        if show_error:
+            st.error(f"Fetch Error: {e}")
         return None
 
-def fetch_random_anime(year=None, season=None, genres=None, ex_genres=None, search=None, ids=None, exclude_ids=None, include_adult=False):
+
+def fetch_random_anime(
+    year=None,
+    season=None,
+    genres=None,
+    ex_genres=None,
+    search=None,
+    ids=None,
+    exclude_ids=None,
+    include_adult=False,
+    exclude_id_set=None,
+):
     current_sort = "POPULARITY_DESC"
-    
-    for attempt in range(10):
-        first_page = fetch_anime(1, current_sort, year, season, genres, ex_genres, search, ids, exclude_ids, include_adult, per_page=1, show_error=False)
-        if not first_page or not first_page.get('media'):
-            continue
-        
-        last_page = first_page['pageInfo']['lastPage']
-        max_safe_page = min(last_page, 4800 // 24)
-        random_p = random.randint(1, max_safe_page)
-        
-        result = fetch_anime(random_p, current_sort, year, season, genres, ex_genres, search, ids, exclude_ids, include_adult, show_error=False)
-        if result and result.get('media'):
-            random.shuffle(result['media'])
-            return result
-    
+    per_page = 24
+
+    first_page = fetch_anime(
+        1,
+        current_sort,
+        year,
+        season,
+        genres,
+        ex_genres,
+        search,
+        ids,
+        exclude_ids,
+        include_adult,
+        per_page=1,
+        show_error=False,
+    )
+    if not first_page or not first_page.get("media"):
+        return None
+
+    total_items = max(1, int(first_page["pageInfo"].get("lastPage", 1)))
+    total_pages = min(max(1, (total_items + per_page - 1) // per_page), 4800 // per_page)
+
+    for _attempt in range(10):
+        random_p = random.randint(1, total_pages)
+        result = fetch_anime(
+            random_p,
+            current_sort,
+            year,
+            season,
+            genres,
+            ex_genres,
+            search,
+            ids,
+            exclude_ids,
+            include_adult,
+            per_page=per_page,
+            show_error=False,
+        )
+        if result and result.get("media"):
+            media_list = result["media"]
+            if exclude_id_set:
+                media_list = [m for m in media_list if m["id"] not in exclude_id_set]
+            if media_list:
+                random.shuffle(media_list)
+                result["media"] = media_list
+                return result
+
     return None
+
+
+def save_watched_entry(a_id, u_score, u_comment, u_count, status):
+    now_dt = datetime.now()
+    if update_db(a_id, "add", u_score, u_comment, u_count, status=status, at_dt=now_dt):
+        if st.session_state.watched_list is None:
+            st.session_state.watched_list = {}
+        st.session_state.watched_list[a_id] = {
+            "id": int(a_id),
+            "at": now_dt,
+            "rating": clamp_rating(u_score),
+            "comment": str(u_comment or ""),
+            "count": sanitize_count(u_count, min_val=1 if status == "watched" else 0, default=1),
+            "status": status,
+        }
+        st.session_state.action_cnt += 1
+        st.rerun()
+
+
+def delete_watched_entry(a_id):
+    if update_db(a_id, "remove"):
+        if st.session_state.watched_list is not None:
+            st.session_state.watched_list.pop(a_id, None)
+        st.session_state.action_cnt += 1
+        st.rerun()
+
+
+def queue_filter_update(**updates):
+    st.session_state.pending_filter_updates = updates
+    st.rerun()
+
 
 # --- 통합 모달 팝업 대화상자 ---
 @st.dialog("🎬 작품 상세 및 관리", width="large")
 def show_anime_modal_dialog(anime):
-    a_id = anime['id']
-    title = anime['title']['native'] or anime['title']['romaji']
-    
-    tab_record, tab_overview, tab_characters, tab_watch = st.tabs([
-        "Record (기록 & 평점)",
-        "Overview (개요)", 
-        "Characters (성우/등장인물)", 
-        "Watch (시청 플랫폼)"
-    ])
-    
+    a_id = anime["id"]
+    title = anime["title"]["native"] or anime["title"]["romaji"]
+
+    tab_record, tab_overview, tab_characters, tab_watch = st.tabs(
+        [
+            "Record (기록 & 평점)",
+            "Overview (개요)",
+            "Characters (성우/등장인물)",
+            "Watch (시청 플랫폼)",
+        ]
+    )
+
     with tab_record:
         if not st.session_state.logged_in:
             st.info("🔒 시청 기록과 평점을 남기려면 구글 로그인이 필요합니다.")
-            flow = get_google_auth_flow()
-            if flow:
-                if 'google_auth_url' not in st.session_state or st.session_state.get('code_verifier') is None:
-                    auth_url, state = flow.authorization_url(prompt='consent', access_type='offline')
-                    st.session_state.google_auth_url = auth_url
-                    st.session_state.code_verifier = flow.code_verifier
-                    oauth_storage[state] = flow.code_verifier
+            auth_url = get_or_create_google_auth_url()
+            if auth_url:
                 st.markdown(
-                    f'<a href="{safe_text(st.session_state.google_auth_url)}" target="_blank" class="google-login-btn">구글 로그인</a>',
+                    f'<a href="{safe_text(auth_url)}" target="_blank" class="google-login-btn">구글 로그인</a>',
                     unsafe_allow_html=True,
                 )
         else:
@@ -1299,133 +1645,150 @@ def show_anime_modal_dialog(anime):
             is_w = a_id in current_watched
             w_data = current_watched.get(a_id, {}) if is_w else {}
             status = w_data.get("status", "watched")
-            
+
             if is_w and status == "watched":
                 st.markdown("##### ✍️ 시청 기록 수정")
-                u_score = st.slider("내 평점", 0.0, 5.0, round(float(w_data.get("rating", 5.0)), 1), 0.1, format="%.1f", key=f"dlg_score_edit_{a_id}_{ac}")
-                raw_count = w_data.get("count", 1)
-                safe_count = max(1, int(raw_count) if raw_count is not None else 1)
-                u_count = st.number_input("시청 횟수", min_value=1, value=safe_count, step=1, key=f"dlg_count_edit_{a_id}_{ac}")
-                u_comment = st.text_area("코멘트", value=w_data.get("comment", ""), placeholder="짧은 감상평을 남겨주세요", key=f"dlg_comm_edit_{a_id}_{ac}")
-                
+                u_score = st.slider(
+                    "내 평점",
+                    0.0,
+                    5.0,
+                    clamp_rating(w_data.get("rating", 5.0)),
+                    0.1,
+                    format="%.1f",
+                    key=f"dlg_score_edit_{a_id}_{ac}",
+                )
+                safe_count = sanitize_count(w_data.get("count", 1), min_val=1, default=1)
+                u_count = st.number_input(
+                    "시청 횟수",
+                    min_value=1,
+                    value=safe_count,
+                    step=1,
+                    key=f"dlg_count_edit_{a_id}_{ac}",
+                )
+                u_comment = st.text_area(
+                    "코멘트",
+                    value=w_data.get("comment", ""),
+                    placeholder="짧은 감상평을 남겨주세요",
+                    key=f"dlg_comm_edit_{a_id}_{ac}",
+                )
+
                 if st.button("업데이트", key=f"dlg_btn_update_{a_id}_{ac}", use_container_width=True, type="primary"):
-                    if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                    st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": u_count, "status": "watched"}
-                    update_db(a_id, "add", u_score, u_comment, u_count, status="watched")
-                    st.session_state.action_cnt += 1
-                    st.rerun()
-                    
+                    save_watched_entry(a_id, u_score, u_comment, u_count, "watched")
+
                 st.divider()
                 if st.button("시청 기록 삭제", key=f"dlg_btn_delete_{a_id}_{ac}", use_container_width=True):
-                    if st.session_state.watched_list is not None:
-                        st.session_state.watched_list.pop(a_id, None)
-                    update_db(a_id, "remove")
-                    st.session_state.action_cnt += 1
-                    st.rerun()
-            elif is_w and (status == "wish" or status == "dropped"):
+                    delete_watched_entry(a_id)
+
+            elif is_w and status in ("wish", "dropped"):
                 status_kr = "보관(볼 작품)" if status == "wish" else "하차 작품"
                 st.markdown(f"##### 📌 현재 상태: {status_kr}")
-                init_count = max(0, int(w_data.get("count", 0)))
-                init_score = round(float(w_data.get("rating", 0.0)), 1)
-                u_score = st.slider("내 평점", 0.0, 5.0, init_score, 0.1, format="%.1f", key=f"dlg_score_wish_to_w_{a_id}_{ac}")
-                u_count = st.number_input("시청 횟수 / 마지막 화수", min_value=0, value=init_count, step=1, key=f"dlg_count_wish_to_w_{a_id}_{ac}")
-                u_comment = st.text_area("코멘트", value=w_data.get("comment", ""), placeholder="짧은 감상평을 남겨주세요", key=f"dlg_comm_wish_to_w_{a_id}_{ac}")
-                
-                if st.button("시청 완료로 기록", key=f"dlg_btn_wish_to_w_{a_id}_{ac}", use_container_width=True, type="primary"):
+                init_count = sanitize_count(w_data.get("count", 0), min_val=0, default=0)
+                init_score = clamp_rating(w_data.get("rating", 0.0), default=0.0)
+                u_score = st.slider(
+                    "내 평점",
+                    0.0,
+                    5.0,
+                    init_score,
+                    0.1,
+                    format="%.1f",
+                    key=f"dlg_score_wish_to_w_{a_id}_{ac}",
+                )
+                u_count = st.number_input(
+                    "시청 횟수 / 마지막 화수",
+                    min_value=0,
+                    value=init_count,
+                    step=1,
+                    key=f"dlg_count_wish_to_w_{a_id}_{ac}",
+                )
+                u_comment = st.text_area(
+                    "코멘트",
+                    value=w_data.get("comment", ""),
+                    placeholder="짧은 감상평을 남겨주세요",
+                    key=f"dlg_comm_wish_to_w_{a_id}_{ac}",
+                )
+
+                if st.button(
+                    "시청 완료로 기록",
+                    key=f"dlg_btn_wish_to_w_{a_id}_{ac}",
+                    use_container_width=True,
+                    type="primary",
+                ):
                     final_watch_count = max(1, int(u_count))
-                    if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                    st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": final_watch_count, "status": "watched"}
-                    update_db(a_id, "add", u_score, u_comment, final_watch_count, status="watched")
-                    st.session_state.action_cnt += 1
-                    st.rerun()
-                
+                    save_watched_entry(a_id, u_score, u_comment, final_watch_count, "watched")
+
                 bu1, bu2 = st.columns(2)
                 with bu1:
                     if status == "wish":
                         if st.button("하차로 변경", key=f"dlg_btn_wish_to_drop_{a_id}_{ac}", use_container_width=True):
-                            st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": u_count, "status": "dropped"}
-                            update_db(a_id, "add", u_score, u_comment, u_count, status="dropped")
-                            st.session_state.action_cnt += 1
-                            st.rerun()
-                    elif status == "dropped":
+                            save_watched_entry(a_id, 0.0, u_comment, u_count, "dropped")
+                    else:
                         if st.button("보관으로 변경", key=f"dlg_btn_drop_to_wish_{a_id}_{ac}", use_container_width=True):
-                            st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "wish"}
-                            update_db(a_id, "add", 0.0, u_comment, u_count, status="wish")
-                            st.session_state.action_cnt += 1
-                            st.rerun()
-                
+                            save_watched_entry(a_id, 0.0, u_comment, u_count, "wish")
+
                 with bu2:
-                    btn_update_label = "기록 업데이트" if status == "wish" else "코멘트 업데이트"
-                    if st.button(btn_update_label, key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
-                        save_count = u_count if status == "wish" else w_data.get("count", 0)
-                        st.session_state.watched_list[a_id] = {
-                            "rating": w_data.get("rating", 0.0),
-                            "comment": u_comment,
-                            "count": save_count,
-                            "status": status,
-                        }
-                        update_db(a_id, "add", w_data.get("rating", 0.0), u_comment, save_count, status=status)
-                        st.session_state.action_cnt += 1
-                        st.rerun()
+                    if st.button("기록 업데이트", key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
+                        save_watched_entry(a_id, w_data.get("rating", 0.0), u_comment, u_count, status)
 
                 st.divider()
                 del_label = "보관 취소" if status == "wish" else "하차 취소"
                 if st.button(del_label, key=f"dlg_btn_wish_del_{a_id}_{ac}", use_container_width=True):
-                    if st.session_state.watched_list is not None:
-                        st.session_state.watched_list.pop(a_id, None)
-                    update_db(a_id, "remove")
-                    st.session_state.action_cnt += 1
-                    st.rerun()
+                    delete_watched_entry(a_id)
+
             else:
                 st.markdown("##### ➕ 새로운 시청 기록 남기기")
-                u_score = st.slider("내 평점", 0.0, 5.0, 5.0, 0.1, format="%.1f", key=f"dlg_score_new_{a_id}_{ac}")
-                u_count = st.number_input("시청 횟수 / 마지막 화수", min_value=1, value=1, step=1, key=f"dlg_count_new_{a_id}_{ac}")
-                u_comment = st.text_area("코멘트", placeholder="짧은 감상평을 남겨주세요", key=f"comm_new_{a_id}_{ac}")
-                
+                u_score = st.slider(
+                    "내 평점",
+                    0.0,
+                    5.0,
+                    5.0,
+                    0.1,
+                    format="%.1f",
+                    key=f"dlg_score_new_{a_id}_{ac}",
+                )
+                u_count = st.number_input(
+                    "시청 횟수 / 마지막 화수",
+                    min_value=1,
+                    value=1,
+                    step=1,
+                    key=f"dlg_count_new_{a_id}_{ac}",
+                )
+                u_comment = st.text_area(
+                    "코멘트",
+                    placeholder="짧은 감상평을 남겨주세요",
+                    key=f"comm_new_{a_id}_{ac}",
+                )
+
                 if st.button("시청 완료 저장", key=f"dlg_btn_save_{a_id}_{ac}", use_container_width=True, type="primary"):
-                    if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                    st.session_state.watched_list[a_id] = {"rating": u_score, "comment": u_comment, "count": u_count, "status": "watched"}
-                    update_db(a_id, "add", u_score, u_comment, u_count, status="watched")
-                    st.session_state.action_cnt += 1
-                    st.rerun()
-                
+                    save_watched_entry(a_id, u_score, u_comment, u_count, "watched")
+
                 bw1, bw2 = st.columns(2)
                 with bw1:
                     if st.button("보관(볼 작품)", key=f"dlg_btn_wish_{a_id}_{ac}", use_container_width=True):
-                        if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                        st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "wish"}
-                        update_db(a_id, "add", 0.0, u_comment, u_count, status="wish")
-                        st.session_state.action_cnt += 1
-                        st.rerun()
+                        save_watched_entry(a_id, 0.0, u_comment, u_count, "wish")
                 with bw2:
                     if st.button("하차", key=f"dlg_btn_drop_{a_id}_{ac}", use_container_width=True):
-                        if st.session_state.watched_list is None: st.session_state.watched_list = {}
-                        st.session_state.watched_list[a_id] = {"rating": 0.0, "comment": u_comment, "count": u_count, "status": "dropped"}
-                        update_db(a_id, "add", 0.0, u_comment, u_count, status="dropped")
-                        st.session_state.action_cnt += 1
-                        st.rerun()
+                        save_watched_entry(a_id, 0.0, u_comment, u_count, "dropped")
 
     with tab_overview:
         st.markdown(f"#### {safe_text(title)}")
-        
-        studios = anime.get('studios', {}).get('nodes', [])
+
+        studios = anime.get("studios", {}).get("nodes", [])
         if studios:
             st.markdown("**🏢 제작사 (클릭 시 제작사 작품 검색)**")
             st_cols = st.columns(4)
             for idx, st_item in enumerate(studios):
-                st_name = st_item.get('name')
+                st_name = st_item.get("name")
                 if st_name:
                     with st_cols[idx % 4]:
-                        if st.button(f"🏢 {st_name}", key=f"dlg_studio_btn_{a_id}_{st_item.get('id', idx)}", use_container_width=True):
-                            st.query_params.clear()
-                            st.query_params["studio"] = st_name
-                            st.session_state.studio_search_input = st_name
-                            st.session_state.all_media = []
-                            st.session_state.page = 1
-                            st.rerun()
+                        if st.button(
+                            f"🏢 {st_name}",
+                            key=f"dlg_studio_btn_{a_id}_{st_item.get('id', idx)}",
+                            use_container_width=True,
+                        ):
+                            queue_filter_update(clear_all=True, studio=st_name)
             st.write("")
 
-        genres = [g for g in anime.get('genres', []) if g != "Hentai"]
+        genres = [g for g in anime.get("genres", []) if g != "Hentai"]
         if genres:
             st.markdown("**🏷️ 장르 선택 (클릭 시 필터 추가)**")
             g_cols = st.columns(4)
@@ -1433,17 +1796,15 @@ def show_anime_modal_dialog(anime):
                 ko_g = KO_GENRE_MAP.get(g, g)
                 with g_cols[idx % 4]:
                     if st.button(ko_g, key=f"dlg_g_btn_{a_id}_{g}", use_container_width=True):
-                        current_g_str = st.query_params.get("genres", "")
-                        current_g = [x for x in current_g_str.split(",") if x] if current_g_str else []
+                        current_g = [x for x in st.query_params.get("genres", "").split(",") if x in GENRE_KO_TO_EN]
                         if ko_g not in current_g:
                             current_g.append(ko_g)
-                            st.query_params["genres"] = ",".join(current_g)
-                            st.rerun()
+                            queue_filter_update(genres=current_g)
             st.write("")
-        
+
         c_link1, c_link2 = st.columns(2)
         with c_link1:
-            st.link_button("🌐 AniList 페이지 바로가기", anime['siteUrl'], use_container_width=True)
+            st.link_button("🌐 AniList 페이지 바로가기", anime["siteUrl"], use_container_width=True)
         with c_link2:
             if st.button("🔍 이 작품 제목으로 검색하기", key=f"dlg_btn_search_{a_id}", use_container_width=True, type="primary"):
                 st.session_state.pending_title_search = title
@@ -1452,30 +1813,35 @@ def show_anime_modal_dialog(anime):
     with tab_characters:
         with st.spinner("캐릭터 및 성우 정보를 불러오는 중..."):
             char_edges = fetch_anime_characters(a_id)
-            
+
         if not char_edges:
             st.info("등록된 등장인물 및 성우 정보가 없습니다.")
         else:
             st.caption("💡 성우 버튼을 클릭하면 해당 성우의 다른 출연작들을 검색합니다.")
             for row_start in range(0, len(char_edges), 3):
                 row_cols = st.columns(3)
-                for col_idx, edge in enumerate(char_edges[row_start:row_start + 3]):
+                for col_idx, edge in enumerate(char_edges[row_start : row_start + 3]):
                     idx = row_start + col_idx
-                    char_node = edge.get('node', {})
-                    char_name = char_node.get('name', {}).get('native') or char_node.get('name', {}).get('full') or "Unknown"
-                    char_img = char_node.get('image', {}).get('medium') or "https://via.placeholder.com/60x80?text=No+Image"
-                    role = edge.get('role', 'Main')
+                    char_node = edge.get("node", {})
+                    char_name = (
+                        char_node.get("name", {}).get("native")
+                        or char_node.get("name", {}).get("full")
+                        or "Unknown"
+                    )
+                    char_img = char_node.get("image", {}).get("medium") or NO_IMG_SMALL
+                    role = edge.get("role", "Main")
                     role_label = "Main" if role == "MAIN" else "Supporting"
-                    
-                    vas = edge.get('voiceActors', [])
+
+                    vas = edge.get("voiceActors", [])
                     va = vas[0] if vas else None
-                    va_full_name = va.get('name', {}).get('full', "") if va else ""
-                    va_native_name = va.get('name', {}).get('native', "") if va else ""
-                    va_img = va.get('image', {}).get('medium') if va else "https://via.placeholder.com/60x80?text=No+Image"
-                    va_lang = va.get('languageV2', 'Japanese') if va else ""
-                    
+                    va_full_name = va.get("name", {}).get("full", "") if va else ""
+                    va_native_name = va.get("name", {}).get("native", "") if va else ""
+                    va_img = va.get("image", {}).get("medium") if va else NO_IMG_SMALL
+                    va_lang = va.get("languageV2", "Japanese") if va else ""
+
                     with row_cols[col_idx]:
-                        st.markdown(f"""
+                        st.markdown(
+                            f"""
                         <div class="char-card">
                             <div class="char-side">
                                 <img src="{safe_text(char_img)}" class="char-img" />
@@ -1492,131 +1858,242 @@ def show_anime_modal_dialog(anime):
                                 <img src="{safe_text(va_img)}" class="va-img" />
                             </div>
                         </div>
-                        """, unsafe_allow_html=True)
-                        
+                        """,
+                            unsafe_allow_html=True,
+                        )
+
                         if va_full_name:
                             if st.button(f"🎙️ {va_full_name}", key=f"btn_filter_va_{a_id}_{idx}", use_container_width=True):
-                                st.query_params.clear()
-                                st.query_params["va"] = va_full_name
-                                st.session_state.all_media = []
-                                st.session_state.page = 1
-                                st.rerun()
+                                queue_filter_update(clear_all=True, va=va_full_name)
                         st.write("")
 
     with tab_watch:
         st.markdown("**📺 플랫폼 검색 바로가기**")
         encoded_title = urllib.parse.quote(title)
         all_plat_map = dict(DEFAULT_PLATFORMS, **st.session_state.custom_platforms)
-        active_plats = [p for p in st.session_state.selected_platforms if p in all_plat_map]
-        
+        active_plats = [
+            p
+            for p in st.session_state.selected_platforms
+            if p in all_plat_map and is_valid_platform_url(all_plat_map[p])
+        ]
+
         if active_plats:
             p_cols = st.columns(2)
             for idx, p_name in enumerate(active_plats):
                 target_template = all_plat_map[p_name]
-                target_url = target_template.format(query=encoded_title)
+                target_url = target_template.replace("{query}", encoded_title)
                 with p_cols[idx % 2]:
                     st.link_button(f"🌐 {p_name}에서 검색", target_url, use_container_width=True)
         else:
             st.caption("선택된 플랫폼이 없습니다. 사이드바 설정(⚙️)에서 플랫폼을 추가하세요.")
 
+
+def apply_pending_updates_before_widgets():
+    if st.session_state.pending_title_search is not None:
+        picked_title = st.session_state.pending_title_search
+        st.session_state.pending_title_search = None
+        for p in ["va", "char", "studio"]:
+            if p in st.query_params:
+                del st.query_params[p]
+        st.query_params["q"] = picked_title
+        st.session_state.search_type_select = "제목"
+        st.session_state.unified_search_input = picked_title
+        st.session_state.prev_unified_search = ("제목", picked_title)
+        st.session_state.all_media = []
+        st.session_state.page = 1
+        st.session_state.api_page = 1
+        st.session_state.has_next = True
+        st.session_state.is_random_mode = False
+        st.session_state.random_media = None
+
+    pending = st.session_state.pending_filter_updates
+    if pending:
+        st.session_state.pending_filter_updates = None
+        if pending.get("clear_all"):
+            for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch"]:
+                if key in st.query_params:
+                    del st.query_params[key]
+            st.session_state.year_filter = "전체"
+            st.session_state.season_filter = "전체"
+            st.session_state.genre_filter = []
+            st.session_state.ex_genre_filter = []
+            st.session_state.watch_filter = "전체"
+            st.session_state.unified_search_input = ""
+            st.session_state.search_type_select = "제목"
+            st.session_state.prev_unified_search = ("제목", "")
+
+        if "va" in pending:
+            st.query_params["va"] = pending["va"]
+            st.session_state.search_type_select = "성우"
+            st.session_state.unified_search_input = pending["va"]
+            st.session_state.prev_unified_search = ("성우", pending["va"])
+        if "studio" in pending:
+            st.query_params["studio"] = pending["studio"]
+            st.session_state.search_type_select = "제작사"
+            st.session_state.unified_search_input = pending["studio"]
+            st.session_state.prev_unified_search = ("제작사", pending["studio"])
+        if "genres" in pending:
+            g_list = [g for g in pending["genres"] if g in GENRE_KO_TO_EN]
+            if g_list:
+                st.query_params["genres"] = ",".join(g_list)
+            elif "genres" in st.query_params:
+                del st.query_params["genres"]
+            st.session_state.genre_filter = g_list
+        if "year" in pending:
+            y_val = pending["year"]
+            if y_val == "전체":
+                if "year" in st.query_params:
+                    del st.query_params["year"]
+                st.session_state.year_filter = "전체"
+            else:
+                st.query_params["year"] = str(y_val)
+                st.session_state.year_filter = int(y_val)
+        if "season" in pending:
+            s_val = pending["season"]
+            if s_val in SEASON_LABELS:
+                if s_val == "전체":
+                    if "season" in st.query_params:
+                        del st.query_params["season"]
+                else:
+                    st.query_params["season"] = s_val
+                st.session_state.season_filter = s_val
+        if "watch" in pending:
+            w_val = pending["watch"]
+            if w_val in WATCH_OPTIONS:
+                if w_val == "전체":
+                    if "watch" in st.query_params:
+                        del st.query_params["watch"]
+                else:
+                    st.query_params["watch"] = w_val
+                st.session_state.watch_filter = w_val
+
+        st.session_state.all_media = []
+        st.session_state.page = 1
+        st.session_state.api_page = 1
+        st.session_state.has_next = True
+        st.session_state.is_random_mode = False
+        st.session_state.random_media = None
+
+
 # 5. 사이드바 UI
 with st.sidebar:
     st.header("👤 계정")
     if not st.session_state.logged_in:
-        flow = get_google_auth_flow()
-        if flow:
-            if 'google_auth_url' not in st.session_state or st.session_state.code_verifier is None:
-                auth_url, state = flow.authorization_url(prompt='consent', access_type='offline')
-                st.session_state.google_auth_url = auth_url
-                st.session_state.code_verifier = flow.code_verifier
-                oauth_storage[state] = flow.code_verifier
-            
-            st.markdown(f'<a href="{safe_text(st.session_state.google_auth_url)}" target="_blank" class="google-login-btn">구글 로그인</a>', unsafe_allow_html=True)
+        auth_url = get_or_create_google_auth_url()
+        if auth_url:
+            st.markdown(
+                f'<a href="{safe_text(auth_url)}" target="_blank" class="google-login-btn">구글 로그인</a>',
+                unsafe_allow_html=True,
+            )
     else:
         st.success(f"**{safe_text(st.session_state.user_info.get('name'))}**님")
-        
+
         current_watched = st.session_state.watched_list or {}
         watched_count = len(current_watched)
-        
+
         if "stats_cache" not in st.session_state:
             st.session_state.stats_cache = {"hash": None, "data": None}
-            
-        current_hash = hash(("v3", frozenset((k, v.get('rating', 0), v.get('count', 1)) for k, v in current_watched.items())))
-        
+
+        current_hash = hash(
+            (
+                "v4",
+                frozenset(
+                    (
+                        k,
+                        v.get("status", "watched"),
+                        float(v.get("rating", 0)),
+                        int(v.get("count", 1)),
+                    )
+                    for k, v in current_watched.items()
+                ),
+            )
+        )
+
         if st.session_state.stats_cache["hash"] != current_hash:
             if watched_count > 0:
                 stats_pbar = st.empty()
                 with st.spinner("통계 분석 중..."):
-                    actually_watched = {k: v for k, v in current_watched.items() if v.get('status', 'watched') == 'watched'}
+                    actually_watched = {
+                        k: v for k, v in current_watched.items() if v.get("status", "watched") == "watched"
+                    }
                     watched_count_stats = len(actually_watched)
-                    
+
                     if watched_count_stats > 0:
-                        avg_score = sum(v.get('rating', 0) for v in actually_watched.values()) / watched_count_stats
+                        avg_score = (
+                            sum(v.get("rating", 0) for v in actually_watched.values()) / watched_count_stats
+                        )
                         watched_ids = [int(aid) for aid in actually_watched.keys()]
                         meta_map = get_watched_metadata(watched_ids, p_bar_container=stats_pbar)
                         stats_pbar.empty()
-                        
+
                         total_minutes = 0
-                        genre_stats = {} 
-                        
+                        genre_stats = {}
+
                         parent = {aid: aid for aid in watched_ids}
+
                         def find(i):
-                            if parent[i] == i: return i
+                            if parent[i] == i:
+                                return i
                             parent[i] = find(parent[i])
                             return parent[i]
+
                         def union(i, j):
-                            root_i = find(i); root_j = find(j)
-                            if root_i != root_j: parent[root_i] = root_j
+                            root_i = find(i)
+                            root_j = find(j)
+                            if root_i != root_j:
+                                parent[root_i] = root_j
 
                         related_to_watched = {}
-                        valid_rel_types = ['PREQUEL', 'SEQUEL', 'PARENT','SUMMARY']
-                        
+                        valid_rel_types = ["PREQUEL", "SEQUEL", "PARENT", "SUMMARY"]
+
                         for aid in watched_ids:
                             meta = meta_map.get(aid)
-                            if not meta: continue
-                            if aid not in related_to_watched: related_to_watched[aid] = set()
-                            related_to_watched[aid].add(aid)
-                            for edge in meta.get('relations', []):
-                                rel_id = edge['node']['id']
-                                if edge['relationType'] in valid_rel_types:
-                                    if rel_id not in related_to_watched: related_to_watched[rel_id] = set()
-                                    related_to_watched[rel_id].add(aid)
-                        
-                        for rel_id, aids in related_to_watched.items():
+                            if not meta:
+                                continue
+                            related_to_watched.setdefault(aid, set()).add(aid)
+                            for edge in meta.get("relations", []):
+                                rel_id = edge["node"]["id"]
+                                if edge["relationType"] in valid_rel_types:
+                                    related_to_watched.setdefault(rel_id, set()).add(aid)
+
+                        for _rel_id, aids in related_to_watched.items():
                             aids_list = list(aids)
                             for i in range(len(aids_list) - 1):
-                                union(aids_list[i], aids_list[i+1])
-                        
+                                union(aids_list[i], aids_list[i + 1])
+
                         series_count = len(set(find(aid) for aid in watched_ids))
 
                         total_episodes = 0
                         quarterly_stats = {}
                         for aid, info in actually_watched.items():
                             meta = meta_map.get(aid)
-                            rating = info.get('rating', 0)
+                            rating = info.get("rating", 0)
                             if meta:
-                                count = info.get('count', 1)
-                                eps = meta.get('episodes') or 0
+                                count = info.get("count", 1)
+                                eps = meta.get("episodes") or 0
                                 total_episodes += eps * count
-                                total_minutes += eps * (meta.get('duration') or 0) * count
-                                
-                                y = meta.get('seasonYear')
-                                s = meta.get('season')
+                                total_minutes += eps * (meta.get("duration") or 0) * count
+
+                                y = meta.get("seasonYear")
+                                s = meta.get("season")
                                 if y:
                                     q_key = (int(y), s)
-                                    if q_key not in quarterly_stats: quarterly_stats[q_key] = [0.0, 0]
+                                    if q_key not in quarterly_stats:
+                                        quarterly_stats[q_key] = [0.0, 0]
                                     quarterly_stats[q_key][0] += rating
                                     quarterly_stats[q_key][1] += 1
 
-                                for g in meta.get('genres', []):
-                                    if g == "Hentai": continue
+                                for g in meta.get("genres", []):
+                                    if g == "Hentai":
+                                        continue
                                     ko_g = KO_GENRE_MAP.get(g, g)
-                                    if ko_g not in genre_stats: genre_stats[ko_g] = [0, 0]
+                                    if ko_g not in genre_stats:
+                                        genre_stats[ko_g] = [0.0, 0]
                                     genre_stats[ko_g][0] += rating
                                     genre_stats[ko_g][1] += 1
-                        
+
                         sorted_genres = sorted(genre_stats.items(), key=lambda x: x[1][1], reverse=True)
-                        
+
                         st.session_state.stats_cache = {
                             "hash": current_hash,
                             "data": {
@@ -1626,26 +2103,44 @@ with st.sidebar:
                                 "total_minutes": total_minutes,
                                 "sorted_genres": sorted_genres,
                                 "watched_count_stats": watched_count_stats,
-                                "quarterly_stats": quarterly_stats
-                            }
+                                "quarterly_stats": quarterly_stats,
+                            },
                         }
                     else:
                         st.session_state.stats_cache = {
                             "hash": current_hash,
                             "data": {
-                                "avg_score": 0, "series_count": 0, "total_episodes": 0, "total_minutes": 0, "sorted_genres": [], "watched_count_stats": 0, "quarterly_stats": {}
-                            }
+                                "avg_score": 0,
+                                "series_count": 0,
+                                "total_episodes": 0,
+                                "total_minutes": 0,
+                                "sorted_genres": [],
+                                "watched_count_stats": 0,
+                                "quarterly_stats": {},
+                            },
                         }
             else:
                 st.session_state.stats_cache = {
                     "hash": current_hash,
                     "data": {
-                        "avg_score": 0, "series_count": 0, "total_episodes": 0, "total_minutes": 0, "sorted_genres": [], "watched_count_stats": 0, "quarterly_stats": {}
-                    }
+                        "avg_score": 0,
+                        "series_count": 0,
+                        "total_episodes": 0,
+                        "total_minutes": 0,
+                        "sorted_genres": [],
+                        "watched_count_stats": 0,
+                        "quarterly_stats": {},
+                    },
                 }
 
         stats = st.session_state.stats_cache["data"] or {
-            "avg_score": 0, "series_count": 0, "total_episodes": 0, "total_minutes": 0, "sorted_genres": [], "watched_count_stats": 0, "quarterly_stats": {}
+            "avg_score": 0,
+            "series_count": 0,
+            "total_episodes": 0,
+            "total_minutes": 0,
+            "sorted_genres": [],
+            "watched_count_stats": 0,
+            "quarterly_stats": {},
         }
         avg_score = stats["avg_score"]
         series_count = stats["series_count"]
@@ -1658,14 +2153,20 @@ with st.sidebar:
         st.write("<div style='height: 10px;'></div>", unsafe_allow_html=True)
         col_title, col_opt = st.columns([3, 1])
         with col_title:
-            st.markdown('<div style="font-size: 0.9rem; font-weight: bold; margin-top: 5px;">📊 나의 아카이브 현황</div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div style="font-size: 0.9rem; font-weight: bold; margin-top: 5px;">📊 나의 아카이브 현황</div>',
+                unsafe_allow_html=True,
+            )
         with col_opt:
             with st.popover("⚙️", help="설정"):
                 st.markdown("**⏱️ 시청 시간 단위**")
-                t_unit = st.selectbox("시간 단위", ["일", "시간", "분", "초"], 
-                                      index=["일", "시간", "분", "초"].index(st.session_state.time_unit), 
-                                      key="time_unit_selector",
-                                      label_visibility="collapsed")
+                t_unit = st.selectbox(
+                    "시간 단위",
+                    ["일", "시간", "분", "초"],
+                    index=["일", "시간", "분", "초"].index(st.session_state.time_unit),
+                    key="time_unit_selector",
+                    label_visibility="collapsed",
+                )
                 if t_unit != st.session_state.time_unit:
                     st.session_state.time_unit = t_unit
                     update_user_setting("time_unit", t_unit)
@@ -1678,7 +2179,7 @@ with st.sidebar:
                     "표시할 플랫폼 선택",
                     options=list(all_plat_map.keys()),
                     default=[p for p in st.session_state.selected_platforms if p in all_plat_map],
-                    key="platform_multiselect"
+                    key="platform_multiselect",
                 )
                 if chosen_plats != st.session_state.selected_platforms:
                     st.session_state.selected_platforms = chosen_plats
@@ -1687,27 +2188,39 @@ with st.sidebar:
 
                 with st.expander("➕ 새 플랫폼 직접 추가"):
                     c_name = st.text_input("플랫폼 이름", placeholder="예: 넷플릭스", key="new_plat_name")
-                    c_url = st.text_input("검색 URL ({query} 포함)", placeholder="https://example.com/search?q={query}", key="new_plat_url")
-                    
+                    c_url = st.text_input(
+                        "검색 URL ({query} 포함)",
+                        placeholder="https://example.com/search?q={query}",
+                        key="new_plat_url",
+                    )
+
                     if st.button("플랫폼 추가", use_container_width=True):
-                        if c_name and c_url and "{query}" in c_url:
-                            st.session_state.custom_platforms[c_name] = c_url
-                            if c_name not in st.session_state.selected_platforms:
-                                st.session_state.selected_platforms.append(c_name)
+                        if c_name.strip() and is_valid_platform_url(c_url):
+                            clean_name = c_name.strip()
+                            clean_url = c_url.strip()
+                            st.session_state.custom_platforms[clean_name] = clean_url
+                            if clean_name not in st.session_state.selected_platforms:
+                                st.session_state.selected_platforms.append(clean_name)
                             update_user_setting("custom_platforms", st.session_state.custom_platforms)
                             update_user_setting("selected_platforms", st.session_state.selected_platforms)
-                            st.toast(f"✅ '{c_name}' 플랫폼이 추가되었습니다.")
+                            st.toast(f"✅ '{clean_name}' 플랫폼이 추가되었습니다.")
                             st.rerun()
                         else:
-                            st.error("이름과 `{query}`가 포함된 URL을 입력해주세요.")
+                            st.error("이름과 `http://` 또는 `https://`로 시작하며 `{query}`가 포함된 URL을 입력해주세요.")
 
-        if st.session_state.time_unit == "일": total_time_str = f"{total_minutes / 1440:.1f}일"
-        elif st.session_state.time_unit == "시간": total_time_str = f"{total_minutes / 60:.1f}시간"
-        elif st.session_state.time_unit == "분": total_time_str = f"{total_minutes:,}분"
-        elif st.session_state.time_unit == "초": total_time_str = f"{total_minutes * 60:,}초"
-        else: total_time_str = f"{total_minutes / 60:.1f}시간"
+        if st.session_state.time_unit == "일":
+            total_time_str = f"{total_minutes / 1440:.1f}일"
+        elif st.session_state.time_unit == "시간":
+            total_time_str = f"{total_minutes / 60:.1f}시간"
+        elif st.session_state.time_unit == "분":
+            total_time_str = f"{total_minutes:,}분"
+        elif st.session_state.time_unit == "초":
+            total_time_str = f"{total_minutes * 60:,}초"
+        else:
+            total_time_str = f"{total_minutes / 60:.1f}시간"
 
-        st.markdown(f"""
+        st.markdown(
+            f"""
         <div style="background: rgba(76, 175, 80, 0.1); padding: 15px; border-radius: 12px; border: 1px solid rgba(76, 175, 80, 0.2); margin-bottom: 15px;">
             <div style="display: flex; justify-content: space-around; align-items: center; text-align: center; margin-bottom: 15px;">
                 <div>
@@ -1737,14 +2250,17 @@ with st.sidebar:
                 </div>
             </div>
         </div>
-        """, unsafe_allow_html=True)
+        """,
+            unsafe_allow_html=True,
+        )
 
         with st.expander("📊 장르별 상세 분석"):
             if watched_count > 0:
                 for g_name, g_data in sorted_genres:
                     g_avg = g_data[0] / g_data[1]
                     g_count = g_data[1]
-                    st.markdown(f"""
+                    st.markdown(
+                        f"""
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 4px; border-bottom: 1px solid #eee;">
                         <span style="font-weight: 600; font-size: 0.9rem;">{safe_text(g_name)}</span>
                         <div style="text-align: right;">
@@ -1752,22 +2268,34 @@ with st.sidebar:
                             <span style="color: #f39c12; font-size: 0.85rem; margin-left: 8px;">★ {g_avg:.2f}</span>
                         </div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    """,
+                        unsafe_allow_html=True,
+                    )
             else:
                 st.caption("데이터가 없습니다.")
 
         with st.expander("📅 분기별 시청 통계"):
             if quarterly_stats:
-                years_sorted = sorted(set(y for y, s in quarterly_stats.keys()), reverse=True)
+                years_sorted = sorted(set(y for y, _s in quarterly_stats.keys()), reverse=True)
                 for y in years_sorted:
-                    year_total = sum((d[1] if isinstance(d, (list, tuple)) else d) for (yr, s), d in quarterly_stats.items() if yr == y)
+                    year_total = sum(
+                        (d[1] if isinstance(d, (list, tuple)) else d)
+                        for (yr, _s), d in quarterly_stats.items()
+                        if yr == y
+                    )
                     with st.expander(f"{y}년 ({year_total}작품)"):
-                        for s_val, s_lab in [("WINTER", "1분기"), ("SPRING", "2분기"), ("SUMMER", "3분기"), ("FALL", "4분기")]:
+                        for s_val, s_lab in [
+                            ("WINTER", "1분기"),
+                            ("SPRING", "2분기"),
+                            ("SUMMER", "3분기"),
+                            ("FALL", "4분기"),
+                        ]:
                             q_data = quarterly_stats.get((y, s_val))
                             if q_data and isinstance(q_data, (list, tuple)):
                                 r_sum, count = q_data
                                 q_avg = r_sum / count
-                                st.markdown(f"""
+                                st.markdown(
+                                    f"""
                                 <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 4px; border-bottom: 1px solid #eee;">
                                     <div style="flex: 0 0 auto;">
                                         <span style="font-weight: 600; font-size: 0.9rem;">{safe_text(s_lab)}</span>
@@ -1777,20 +2305,19 @@ with st.sidebar:
                                         <span style="color: #f39c12; font-size: 0.85rem; margin-left: 8px;">★ {q_avg:.2f}</span>
                                     </div>
                                 </div>
-                                """, unsafe_allow_html=True)
-                                
-                                if st.button(f"선택: {s_lab}", key=f"q_filter_btn_{y}_{s_val}", use_container_width=True):
-                                    st.query_params["year"] = str(y)
-                                    st.query_params["season"] = s_lab
+                                """,
+                                    unsafe_allow_html=True,
+                                )
+
+                                if st.button(
+                                    f"선택: {s_lab}",
+                                    key=f"q_filter_btn_{y}_{s_val}",
+                                    use_container_width=True,
+                                ):
+                                    updates = {"year": y, "season": s_lab}
                                     if st.session_state.logged_in:
-                                        st.query_params["watch"] = "본 작품만"
-                                    st.session_state.all_media = []
-                                    st.session_state.page = 1
-                                    st.session_state.api_page = 1
-                                    st.session_state.has_next = True
-                                    st.session_state.is_random_mode = False
-                                    st.session_state.random_media = None
-                                    st.rerun()
+                                        updates["watch"] = "본 작품만"
+                                    queue_filter_update(**updates)
             else:
                 st.caption("시청 완료 데이터가 없습니다.")
 
@@ -1800,57 +2327,79 @@ with st.sidebar:
                     with st.spinner("작품 정보를 불러오는 중..."):
                         watched_ids = list(current_watched.keys())
                         meta_map = get_watched_metadata(watched_ids)
-                        
+
                         export_dict = {}
                         for aid, info in current_watched.items():
                             meta = meta_map.get(aid, {})
+                            at_val = info.get("at")
+                            at_iso = at_val.isoformat() if hasattr(at_val, "isoformat") else (str(at_val) if at_val else None)
                             export_dict[str(aid)] = {
                                 "title": meta.get("title", {"native": "Unknown", "romaji": "Unknown"}),
-                                "rating": info.get("rating", 5.0),
+                                "rating": clamp_rating(info.get("rating", 5.0)),
                                 "comment": info.get("comment", ""),
                                 "count": info.get("count", 1),
                                 "status": info.get("status", "watched"),
+                                "at": at_iso,
                             }
-                        
+
                         json_str = json.dumps(export_dict, ensure_ascii=False, indent=2)
                         st.download_button(
                             label="📥 JSON 다운로드",
                             data=json_str,
                             file_name=f"anime_archive_{datetime.now().strftime('%Y%m%d')}.json",
                             mime="application/json",
-                            use_container_width=True
+                            use_container_width=True,
                         )
             else:
                 st.caption("내보낼 데이터가 없습니다.")
-            
+
             st.divider()
-            
-            uploaded_file = st.file_uploader("JSON 파일 가져오기", type=["json"], help="기존에 내보낸 JSON 파일을 업로드하세요.")
+
+            uploaded_file = st.file_uploader(
+                "JSON 파일 가져오기",
+                type=["json"],
+                help="기존에 내보낸 JSON 파일을 업로드하세요.",
+            )
             if uploaded_file:
                 try:
                     import_data = json.load(uploaded_file)
-                    if st.button("🚀 데이터 병합 및 업로드", use_container_width=True, type="primary"):
+                    if not isinstance(import_data, dict):
+                        st.error("올바른 JSON 객체 형식이 아닙니다.")
+                    elif st.button("🚀 데이터 병합 및 업로드", use_container_width=True, type="primary"):
+                        existing_map = normalize_watched_map(st.session_state.watched_list)
                         valid_data = {}
                         for k, v in import_data.items():
+                            if not isinstance(v, dict):
+                                continue
                             try:
                                 aid = int(k)
-                                status_val = v.get("status", "watched")
-                                if status_val not in ("watched", "wish", "dropped"):
-                                    status_val = "watched"
-                                valid_data[aid] = {
-                                    "rating": float(v.get("rating", 5.0)),
-                                    "comment": str(v.get("comment", "")),
-                                    "count": int(v.get("count", 1)),
-                                    "status": status_val,
-                                }
-                            except: continue
-                        
+                            except (TypeError, ValueError):
+                                continue
+                            status_val = v.get("status", "watched")
+                            if status_val not in ("watched", "wish", "dropped"):
+                                status_val = "watched"
+                            min_count = 1 if status_val == "watched" else 0
+                            preserved_at = v.get("at") or (existing_map.get(aid) or {}).get("at") or datetime.now()
+                            valid_data[aid] = {
+                                "id": aid,
+                                "at": preserved_at,
+                                "rating": clamp_rating(
+                                    v.get("rating", 5.0 if status_val == "watched" else 0.0)
+                                ),
+                                "comment": str(v.get("comment", "") or ""),
+                                "count": sanitize_count(
+                                    v.get("count", min_count), min_val=min_count, default=min_count
+                                ),
+                                "status": status_val,
+                            }
+
                         if valid_data:
-                            st.session_state.watched_list = normalize_watched_map(st.session_state.watched_list)
-                            st.session_state.watched_list.update(valid_data)
-                            batch_update_db(st.session_state.watched_list)
-                            st.success(f"✅ {len(valid_data)}개의 데이터를 성공적으로 가져왔습니다!")
-                            st.rerun()
+                            merged_map = dict(existing_map)
+                            merged_map.update(valid_data)
+                            if batch_update_db(merged_map):
+                                st.session_state.watched_list = normalize_watched_map(merged_map)
+                                st.success(f"✅ {len(valid_data)}개의 데이터를 성공적으로 가져왔습니다!")
+                                st.rerun()
                         else:
                             st.error("가져올 수 있는 유효한 데이터가 없습니다.")
                 except Exception as e:
@@ -1874,63 +2423,41 @@ with st.sidebar:
                 cookie_name = "anime_user_session"
                 try:
                     cookie_manager.delete(cookie_name)
-                except: pass
-                
-                st.components.v1.html(f"""
-                    <script>
-                        document.cookie = "{cookie_name}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=None; Secure";
-                        document.cookie = "user_{app_id}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=None; Secure";
-                    </script>
-                """, height=0)
+                except Exception:
+                    pass
 
                 st.session_state.logged_in = False
                 st.session_state.user_info = None
                 st.session_state.watched_list = {}
                 st.session_state.logout_clicked = True
-                
+                st.session_state.pop("google_auth_url", None)
+                st.session_state.pop("code_verifier", None)
+
                 st.success("로그아웃 되었습니다.")
                 st.rerun()
 
     st.divider()
     st.header("🔍 검색 및 필터")
 
-    if st.session_state.pending_title_search is not None:
-        picked_title = st.session_state.pending_title_search
-        st.session_state.pending_title_search = None
-        for p in ["va", "char", "studio"]:
-            if p in st.query_params:
-                del st.query_params[p]
-        st.query_params["q"] = picked_title
-        st.session_state.search_type_select = "제목"
-        st.session_state.unified_search_input = picked_title
-        st.session_state.prev_unified_search = ("제목", picked_title)
-        st.session_state.all_media = []
-        st.session_state.page = 1
-        st.session_state.api_page = 1
-        st.session_state.has_next = True
-        st.session_state.is_random_mode = False
+    # 위젯 렌더링 전에 대기 중인 검색/필터 변경 사항을 세션 상태 및 URL에 일괄 반영
+    apply_pending_updates_before_widgets()
 
     def reset_all_filters():
-        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch"]:
+        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch", "adult", "sort"]:
             if key in st.query_params:
                 del st.query_params[key]
-        
-        for k in ["search_input", "va_search_input", "char_search_input", "studio_search_input",
-                  "prev_q", "prev_va", "prev_char", "prev_studio", "unified_search_input"]:
-            if k in st.session_state:
-                st.session_state[k] = ""
-        if "search_type_select" in st.session_state:
-            st.session_state.search_type_select = "제목"
-        if "prev_unified_search" in st.session_state:
-            st.session_state.prev_unified_search = ("제목", "")
-        
+
+        st.session_state.unified_search_input = ""
+        st.session_state.search_type_select = "제목"
+        st.session_state.prev_unified_search = ("제목", "")
         st.session_state.year_filter = "전체"
         st.session_state.season_filter = "전체"
         st.session_state.genre_filter = []
         st.session_state.ex_genre_filter = []
-        if "watch_filter" in st.session_state:
-            st.session_state.watch_filter = "전체"
-        
+        st.session_state.watch_filter = "전체"
+        st.session_state.adult_filter = False
+        st.session_state.sort_by = "인기도순"
+
         st.session_state.all_media = []
         st.session_state.page = 1
         st.session_state.api_page = 1
@@ -1942,15 +2469,6 @@ with st.sidebar:
     search_va = st.query_params.get("va", "")
     search_char = st.query_params.get("char", "")
     search_studio = st.query_params.get("studio", "")
-
-    search_types = ["제목", "성우", "캐릭터", "제작사"]
-    type_param_map = {"제목": "q", "성우": "va", "캐릭터": "char", "제작사": "studio"}
-    placeholder_map = {
-        "제목": "영문 또는 일문 제목",
-        "성우": "성우 이름 (영문/일문)",
-        "캐릭터": "캐릭터 이름 (영문/일문)",
-        "제작사": "예: MAPPA, Kyoto Animation"
-    }
 
     if search_va:
         active_type = "성우"
@@ -1975,28 +2493,32 @@ with st.sidebar:
 
     typed_query = st.text_input(
         "검색",
-        placeholder=placeholder_map.get(active_type, "검색어 입력"),
+        placeholder=PLACEHOLDER_MAP.get(active_type, "검색어 입력"),
         key="unified_search_input",
-        label_visibility="collapsed"
+        label_visibility="collapsed",
     )
 
     selected_type = st.selectbox(
         "검색 대상",
-        search_types,
-        index=search_types.index(active_type),
+        SEARCH_TYPES,
+        index=SEARCH_TYPES.index(active_type) if active_type in SEARCH_TYPES else 0,
         key="search_type_select",
-        label_visibility="collapsed"
+        label_visibility="collapsed",
     )
 
-    st.components.v1.html("""
+    st.components.v1.html(
+        """
         <script>
             function setupInputs() {
                 const doc = window.parent.document;
                 const inputs = doc.querySelectorAll('input');
                 const searchPlaceholders = ["영문 또는 일문 제목", "성우 이름 (영문/일문)", "캐릭터 이름 (영문/일문)", "예: MAPPA, Kyoto Animation", "검색어 입력"];
-                
+
                 inputs.forEach(input => {
+                    if (input.dataset.animeBound === "true") return;
+
                     if (searchPlaceholders.includes(input.placeholder)) {
+                        input.dataset.animeBound = "true";
                         input.type = "search";
                         input.setAttribute("enterkeyhint", "search");
                         input.addEventListener("keydown", (e) => {
@@ -2004,14 +2526,15 @@ with st.sidebar:
                         });
                         return;
                     }
-                    
+
                     const container = input.closest('div[data-testid="stSelectbox"], div[data-testid="stMultiSelect"]');
                     if (container) {
                         const label = container.querySelector('label');
                         const labelText = label ? label.textContent.trim() : "";
                         const targetLabels = ["검색 대상", "년도", "분기", "포함 장르", "제외 장르", "시청 여부", "시간 단위", "정렬 방식", "표시할 플랫폼 선택"];
-                        
+
                         if (targetLabels.includes(labelText)) {
+                            input.dataset.animeBound = "true";
                             input.setAttribute('inputmode', 'none');
                             input.setAttribute('readonly', 'true');
                             input.style.cursor = 'pointer';
@@ -2028,14 +2551,16 @@ with st.sidebar:
                 window.parent.addEventListener('popstate', () => window.parent.location.reload());
             }
         </script>
-    """, height=0)
+    """,
+        height=0,
+    )
 
     if (selected_type, typed_query) != (active_type, active_query):
         for p in ["q", "va", "char", "studio"]:
             if p in st.query_params:
                 del st.query_params[p]
         if typed_query:
-            st.query_params[type_param_map[selected_type]] = typed_query
+            st.query_params[TYPE_PARAM_MAP[selected_type]] = typed_query
         st.session_state.prev_unified_search = (selected_type, typed_query)
         st.session_state.all_media = []
         st.session_state.page = 1
@@ -2053,41 +2578,45 @@ with st.sidebar:
     st.divider()
 
     years = ["전체"] + list(range(datetime.now().year, 1989, -1))
-    url_year = st.query_params.get("year", "전체")
-    year_idx = years.index(int(url_year)) if url_year.isdigit() and int(url_year) in years else 0
-    s_year_val = st.selectbox("년도", years, index=year_idx, key="year_filter")
+    if "year_filter" not in st.session_state:
+        url_year = st.query_params.get("year", "전체")
+        st.session_state.year_filter = (
+            int(url_year) if url_year.isdigit() and int(url_year) in years else "전체"
+        )
+    s_year_val = st.selectbox("년도", years, key="year_filter")
     s_year = s_year_val if s_year_val != "전체" else None
-    
+
     if s_year_val != "전체" and st.query_params.get("year") != str(s_year_val):
         st.query_params["year"] = str(s_year_val)
     elif s_year_val == "전체" and "year" in st.query_params:
         del st.query_params["year"]
 
-    season_labels = ["전체", "1분기", "2분기", "3분기", "4분기"]
-    season_values = [None, "WINTER", "SPRING", "SUMMER", "FALL"]
-    season_map = dict(zip(season_labels, season_values))
-    
-    url_season = st.query_params.get("season", "전체")
-    season_idx = season_labels.index(url_season) if url_season in season_labels else 0
-    s_season_label = st.selectbox("분기", season_labels, index=season_idx, key="season_filter")
-    s_season = season_map[s_season_label]
-    
+    if "season_filter" not in st.session_state:
+        url_season = st.query_params.get("season", "전체")
+        st.session_state.season_filter = url_season if url_season in SEASON_LABELS else "전체"
+    s_season_label = st.selectbox("분기", SEASON_LABELS, key="season_filter")
+    s_season = SEASON_MAP[s_season_label]
+
     if s_season_label != "전체" and st.query_params.get("season") != s_season_label:
         st.query_params["season"] = s_season_label
     elif s_season_label == "전체" and "season" in st.query_params:
         del st.query_params["season"]
 
-    genre_map = {
-        "액션": "Action", "모험": "Adventure", "코미디": "Comedy", "드라마": "Drama", "에치": "Ecchi",
-        "판타지": "Fantasy", "공포": "Horror", "마법소녀": "Mahou Shoujo", "메카": "Mecha", 
-        "음악": "Music", "미스터리": "Mystery", "심리": "Psychological", "로맨스": "Romance", 
-        "SF": "Sci-Fi", "일상": "Slice of Life", "스포츠": "Sports", "초자연": "Supernatural", "스릴러": "Thriller"
-    }
-    
-    url_genres = [g for g in st.query_params.get("genres", "").split(",") if g in genre_map]
-    selected_genres = st.multiselect("포함 장르", list(genre_map.keys()), default=url_genres, key="genre_filter")
-    s_genres = [genre_map[g] for g in selected_genres] if selected_genres else None
-    
+    if "genre_filter" not in st.session_state:
+        st.session_state.genre_filter = [
+            g for g in st.query_params.get("genres", "").split(",") if g in GENRE_KO_TO_EN
+        ]
+    elif not st.session_state.genre_filter and st.query_params.get("genres"):
+        # 최초 로드 시 비어 있던 경우에만 URL에서 복원
+        if "genres_initialized" not in st.session_state:
+            st.session_state.genre_filter = [
+                g for g in st.query_params.get("genres", "").split(",") if g in GENRE_KO_TO_EN
+            ]
+    st.session_state.genres_initialized = True
+
+    selected_genres = st.multiselect("포함 장르", list(GENRE_KO_TO_EN.keys()), key="genre_filter")
+    s_genres = [GENRE_KO_TO_EN[g] for g in selected_genres] if selected_genres else None
+
     if selected_genres:
         new_g_param = ",".join(selected_genres)
         if st.query_params.get("genres") != new_g_param:
@@ -2095,43 +2624,46 @@ with st.sidebar:
     elif "genres" in st.query_params:
         del st.query_params["genres"]
 
-    url_ex_genres = [g for g in st.query_params.get("ex_genres", "").split(",") if g in genre_map]
-    excluded_genres = st.multiselect("제외 장르", list(genre_map.keys()), default=url_ex_genres, key="ex_genre_filter")
-    s_ex_genres = [genre_map[g] for g in excluded_genres] if excluded_genres else None
-    
+    if "ex_genre_filter" not in st.session_state:
+        st.session_state.ex_genre_filter = [
+            g for g in st.query_params.get("ex_genres", "").split(",") if g in GENRE_KO_TO_EN
+        ]
+    excluded_genres = st.multiselect("제외 장르", list(GENRE_KO_TO_EN.keys()), key="ex_genre_filter")
+    s_ex_genres = [GENRE_KO_TO_EN[g] for g in excluded_genres] if excluded_genres else None
+
     if excluded_genres:
         new_eg_param = ",".join(excluded_genres)
         if st.query_params.get("ex_genres") != new_eg_param:
             st.query_params["ex_genres"] = new_eg_param
     elif "ex_genres" in st.query_params:
         del st.query_params["ex_genres"]
-    
-    watch_options = ["전체", "본 작품만", "볼 작품만", "안 본 작품만"]
-    url_watch = st.query_params.get("watch", "전체")
-    watch_idx = watch_options.index(url_watch) if url_watch in watch_options else 0
-    s_watch = st.selectbox("시청 여부", watch_options, index=watch_idx, key="watch_filter") if st.session_state.logged_in else "전체"
-    only_w = (s_watch == "본 작품만")
-    only_wish = (s_watch == "볼 작품만")
-    only_not_w = (s_watch == "안 본 작품만")
-    
+
+    if "watch_filter" not in st.session_state:
+        url_watch = st.query_params.get("watch", "전체")
+        st.session_state.watch_filter = url_watch if url_watch in WATCH_OPTIONS else "전체"
+    s_watch = st.selectbox("시청 여부", WATCH_OPTIONS, key="watch_filter") if st.session_state.logged_in else "전체"
+    only_w = s_watch == "본 작품만"
+    only_wish = s_watch == "볼 작품만"
+    only_not_w = s_watch == "안 본 작품만"
+
     if s_watch != "전체" and st.query_params.get("watch") != s_watch:
         st.query_params["watch"] = s_watch
     elif s_watch == "전체" and "watch" in st.query_params:
         del st.query_params["watch"]
 
-    if st.button("🔄 전체 필터 초기화", use_container_width=True, on_click=reset_all_filters):
-        st.rerun()
+    # on_click 콜백이 실행되면 Streamlit이 자동으로 rerun하므로 중복 st.rerun() 제거
+    st.button("🔄 전체 필터 초기화", use_container_width=True, on_click=reset_all_filters)
 
+    if "adult_filter" not in st.session_state:
+        st.session_state.adult_filter = st.query_params.get("adult", "false") == "true"
     adult_param = st.query_params.get("adult", "false") == "true"
-    s_adult = st.checkbox("성인물 포함", value=adult_param, key="adult_filter")
+    s_adult = st.checkbox("성인물 포함", key="adult_filter")
 
     if s_adult != adult_param:
         st.query_params["adult"] = "true" if s_adult else "false"
-        if "sort_by" in st.session_state:
-            st.query_params["sort"] = st.session_state.sort_by
         st.session_state.page = 1
         st.rerun()
-    
+
     s_rating = 0.0
 
     st.divider()
@@ -2139,32 +2671,35 @@ with st.sidebar:
         with st.spinner("랜덤 작품 찾는 중..."):
             target_ids = None
             exclude_ids = None
+            exclude_id_set = None
             current_watched = st.session_state.watched_list or {}
 
             if only_w:
-                target_ids = [aid for aid, info in current_watched.items() if info.get('status', 'watched') == 'watched']
-                if not target_ids: target_ids = [0]
-                else: target_ids = target_ids[:500]
-            
-            if only_wish:
-                target_ids = [aid for aid, info in current_watched.items() if info.get('status') == 'wish']
-                if not target_ids: target_ids = [0]
-                else: target_ids = target_ids[:500]
-            
-            if only_not_w:
-                exclude_ids = list(current_watched.keys())
-                if exclude_ids: exclude_ids = exclude_ids[:500]
+                target_ids = [
+                    aid for aid, info in current_watched.items() if info.get("status", "watched") == "watched"
+                ]
+                target_ids = target_ids[:500] if target_ids else [0]
+            elif only_wish:
+                target_ids = [aid for aid, info in current_watched.items() if info.get("status") == "wish"]
+                target_ids = target_ids[:500] if target_ids else [0]
+            elif only_not_w:
+                exclude_id_set = set(current_watched.keys())
+                exclude_ids = list(exclude_id_set)[:500] if exclude_id_set else None
 
             random_data = fetch_random_anime(
-                s_year, s_season, s_genres, s_ex_genres,
+                s_year,
+                s_season,
+                s_genres,
+                s_ex_genres,
                 new_search if new_search else None,
                 ids=target_ids,
                 exclude_ids=exclude_ids,
-                include_adult=s_adult
+                include_adult=s_adult,
+                exclude_id_set=exclude_id_set,
             )
-            
+
             if random_data:
-                st.session_state.all_media = random_data['media']
+                st.session_state.all_media = random_data["media"]
                 st.session_state.is_random_mode = True
                 st.session_state.random_media = None
                 st.rerun()
@@ -2187,10 +2722,20 @@ else:
         st.session_state.sort_by = "인기도순"
 
 current_filters = {
-    "q": new_search, "va": new_va_search, "char": new_char_search, "studio": new_studio_search, "y": s_year, "s": s_season, 
-    "g": str(s_genres), "eg": str(s_ex_genres),
-    "only_w": only_w, "only_wish": only_wish, "only_not_w": only_not_w, "adult": s_adult, "rating": s_rating,
-    "sort": st.session_state.sort_by
+    "q": new_search,
+    "va": new_va_search,
+    "char": new_char_search,
+    "studio": new_studio_search,
+    "y": s_year,
+    "s": s_season,
+    "g": str(s_genres),
+    "eg": str(s_ex_genres),
+    "only_w": only_w,
+    "only_wish": only_wish,
+    "only_not_w": only_not_w,
+    "adult": s_adult,
+    "rating": s_rating,
+    "sort": st.session_state.sort_by,
 }
 
 if st.session_state.last_filters != current_filters:
@@ -2203,52 +2748,43 @@ if st.session_state.last_filters != current_filters:
     st.session_state.random_media = None
 
 # 데이터 로드 (일반 애니 목록 조회 시)
-if not new_va_search and not new_char_search and not new_studio_search and st.session_state.has_next and (not st.session_state.all_media or len(st.session_state.all_media) < st.session_state.page * 24):
+if (
+    not new_va_search
+    and not new_char_search
+    and not new_studio_search
+    and st.session_state.has_next
+    and (not st.session_state.all_media or len(st.session_state.all_media) < st.session_state.page * 24)
+):
     target_ids = None
     exclude_ids = None
-    
+
     current_watched = st.session_state.watched_list or {}
     if only_w:
-        target_ids = [aid for aid, info in current_watched.items() if info.get('status', 'watched') == 'watched' and info.get('rating', 0) >= s_rating]
-        
+        target_ids = [
+            aid
+            for aid, info in current_watched.items()
+            if info.get("status", "watched") == "watched" and info.get("rating", 0) >= s_rating
+        ]
+
         if st.session_state.sort_by == "내 평점순":
-            target_ids.sort(key=lambda aid: (
-                current_watched[aid].get('rating', 0), 
-                current_watched[aid].get('count', 1)
-            ), reverse=True)
+            target_ids.sort(
+                key=lambda aid: (
+                    current_watched[aid].get("rating", 0),
+                    current_watched[aid].get("count", 1),
+                ),
+                reverse=True,
+            )
         elif st.session_state.sort_by == "시청 순서순":
-            def get_sort_key(aid):
-                val = current_watched[aid].get('at')
-                if val is None: return datetime.min
-                if isinstance(val, str):
-                    try: return datetime.fromisoformat(val.replace('Z', '+00:00'))
-                    except: return datetime.min
-                if hasattr(val, 'tzinfo') and val.tzinfo is not None:
-                    return val.replace(tzinfo=None)
-                return val
-            target_ids.sort(key=get_sort_key, reverse=True)
-            
-        if not target_ids: target_ids = [0]
+            target_ids.sort(key=lambda aid: get_watch_at_sort_key(current_watched[aid]), reverse=True)
+
+        if not target_ids:
+            target_ids = [0]
 
     elif only_wish:
-        target_ids = [aid for aid, info in current_watched.items() if info.get('status') == 'wish']
-
-        def get_wish_sort_key(aid):
-            val = current_watched[aid].get('at')
-            if val is None:
-                return datetime.min
-            if isinstance(val, str):
-                try:
-                    dt = datetime.fromisoformat(val.replace('Z', '+00:00'))
-                    return dt.replace(tzinfo=None) if dt.tzinfo else dt
-                except Exception:
-                    return datetime.min
-            if hasattr(val, 'tzinfo') and val.tzinfo is not None:
-                return val.replace(tzinfo=None)
-            return val
-
-        target_ids.sort(key=get_wish_sort_key, reverse=True)
-        if not target_ids: target_ids = [0]
+        target_ids = [aid for aid, info in current_watched.items() if info.get("status") == "wish"]
+        target_ids.sort(key=lambda aid: get_watch_at_sort_key(current_watched[aid]), reverse=True)
+        if not target_ids:
+            target_ids = [0]
 
     if only_not_w:
         exclude_ids = list(current_watched.keys())
@@ -2256,9 +2792,9 @@ if not new_va_search and not new_char_search and not new_studio_search and st.se
             exclude_ids = exclude_ids[:500]
 
     api_sort = sort_map.get(st.session_state.sort_by, "POPULARITY_DESC")
-    is_custom_sort = (st.session_state.sort_by in ["내 평점순", "시청 순서순"] and only_w)
+    is_custom_sort = st.session_state.sort_by in ["내 평점순", "시청 순서순"] and only_w
     has_active_filters = any([new_search, s_year, s_season, s_genres, s_ex_genres, s_rating > 0])
-    
+
     if is_custom_sort:
         if has_active_filters:
             if not st.session_state.all_media:
@@ -2267,28 +2803,48 @@ if not new_va_search and not new_char_search and not new_studio_search and st.se
                 with st.spinner("조건에 맞는 시청 기록 찾는 중..."):
                     while True:
                         data = fetch_anime(
-                            temp_api_page, "POPULARITY_DESC", 
-                            s_year, s_season, s_genres, s_ex_genres,
+                            temp_api_page,
+                            "POPULARITY_DESC",
+                            s_year,
+                            s_season,
+                            s_genres,
+                            s_ex_genres,
                             new_search,
-                            ids=None, exclude_ids=exclude_ids,
-                            include_adult=s_adult, per_page=50
+                            ids=None,
+                            exclude_ids=exclude_ids,
+                            include_adult=s_adult,
+                            per_page=50,
                         )
-                        if not data or not data['media']: break
-                        
-                        watched_only = [m for m in data['media'] if m['id'] in current_watched and current_watched[m['id']].get('status', 'watched') == 'watched' and current_watched[m['id']].get('rating', 0) >= s_rating]
+                        if not data or not data["media"]:
+                            break
+
+                        watched_only = [
+                            m
+                            for m in data["media"]
+                            if m["id"] in current_watched
+                            and current_watched[m["id"]].get("status", "watched") == "watched"
+                            and current_watched[m["id"]].get("rating", 0) >= s_rating
+                        ]
                         all_fetched.extend(watched_only)
-                        
-                        if not data['pageInfo']['hasNextPage'] or len(all_fetched) >= 500: break
+
+                        if not data["pageInfo"]["hasNextPage"] or len(all_fetched) >= 500:
+                            break
                         temp_api_page += 1
-                
+
                 if st.session_state.sort_by == "내 평점순":
-                    all_fetched.sort(key=lambda x: (
-                        current_watched.get(x['id'], {}).get('rating', 0),
-                        current_watched.get(x['id'], {}).get('count', 1)
-                    ), reverse=True)
+                    all_fetched.sort(
+                        key=lambda x: (
+                            current_watched.get(x["id"], {}).get("rating", 0),
+                            current_watched.get(x["id"], {}).get("count", 1),
+                        ),
+                        reverse=True,
+                    )
                 elif st.session_state.sort_by == "시청 순서순":
-                    all_fetched.sort(key=lambda x: current_watched.get(x['id'], {}).get('at') or datetime.min, reverse=True)
-                
+                    all_fetched.sort(
+                        key=lambda x: get_watch_at_sort_key(current_watched.get(x["id"], {})),
+                        reverse=True,
+                    )
+
                 st.session_state.all_media = all_fetched
                 st.session_state.has_next = False
                 st.session_state.total_pages = 1
@@ -2296,64 +2852,88 @@ if not new_va_search and not new_char_search and not new_studio_search and st.se
             per_page = 24
             start_idx = (st.session_state.page - 1) * per_page
             end_idx = start_idx + per_page
-            
+
             paged_ids = target_ids[start_idx:end_idx]
-            
+
             if paged_ids:
-                data = fetch_anime(1, "POPULARITY_DESC", None, None, None, None, None, ids=paged_ids, per_page=24)
-                if data and data['media']:
-                    media_dict = {m['id']: m for m in data['media']}
-                    sorted_new_items = []
-                    for aid in paged_ids:
-                        if aid in media_dict: sorted_new_items.append(media_dict[aid])
-                    
-                    existing_ids = {m['id'] for m in st.session_state.all_media}
+                data = fetch_anime(
+                    1,
+                    "POPULARITY_DESC",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ids=paged_ids,
+                    include_adult=True,
+                    per_page=24,
+                )
+                if data and data["media"]:
+                    media_dict = {m["id"]: m for m in data["media"]}
+                    sorted_new_items = [media_dict[aid] for aid in paged_ids if aid in media_dict]
+
+                    existing_ids = {m["id"] for m in st.session_state.all_media}
                     for item in sorted_new_items:
-                        if item['id'] not in existing_ids:
+                        if item["id"] not in existing_ids:
                             st.session_state.all_media.append(item)
-                    
+
                     st.session_state.has_next = end_idx < len(target_ids)
                     st.session_state.total_pages = (len(target_ids) + per_page - 1) // per_page
     else:
-        if api_sort == "MY_SCORE_DESC": api_sort = "POPULARITY_DESC"
-        
+        if api_sort == "MY_SCORE_DESC":
+            api_sort = "POPULARITY_DESC"
+
         attempts = 0
-        while st.session_state.has_next and len(st.session_state.all_media) < st.session_state.page * 24 and attempts < 5:
+        while (
+            st.session_state.has_next
+            and len(st.session_state.all_media) < st.session_state.page * 24
+            and attempts < 5
+        ):
             attempts += 1
             fetch_size = 50 if (only_w or only_not_w) else 24
             api_ids = None if (only_w and has_active_filters) else target_ids
-            
+
             data = fetch_anime(
-                st.session_state.api_page, 
-                api_sort, 
-                s_year, s_season, s_genres, s_ex_genres,
+                st.session_state.api_page,
+                api_sort,
+                s_year,
+                s_season,
+                s_genres,
+                s_ex_genres,
                 new_search,
                 ids=api_ids,
                 exclude_ids=exclude_ids,
                 include_adult=s_adult,
-                per_page=fetch_size
+                per_page=fetch_size,
             )
 
             if data:
-                new_items = data['media']
+                new_items = data["media"]
                 if only_w and has_active_filters:
-                    new_items = [m for m in new_items if m['id'] in current_watched and current_watched[m['id']].get('status', 'watched') == 'watched' and current_watched[m['id']].get('rating', 0) >= s_rating]
+                    new_items = [
+                        m
+                        for m in new_items
+                        if m["id"] in current_watched
+                        and current_watched[m["id"]].get("status", "watched") == "watched"
+                        and current_watched[m["id"]].get("rating", 0) >= s_rating
+                    ]
                 elif only_not_w:
-                    new_items = [m for m in new_items if m['id'] not in current_watched]
-                
-                existing_ids = {m['id'] for m in st.session_state.all_media}
+                    new_items = [m for m in new_items if m["id"] not in current_watched]
+
+                existing_ids = {m["id"] for m in st.session_state.all_media}
                 added_count = 0
                 for item in new_items:
-                    if item['id'] not in existing_ids:
+                    if item["id"] not in existing_ids:
                         st.session_state.all_media.append(item)
                         added_count += 1
-                
-                st.session_state.has_next = data['pageInfo']['hasNextPage']
+
+                st.session_state.has_next = data["pageInfo"]["hasNextPage"]
                 st.session_state.api_page += 1
-                
-                if added_count == 0 and st.session_state.has_next: continue
-                else: break
-            else: break
+
+                if added_count == 0 and st.session_state.has_next:
+                    continue
+                break
+            break
 
 # --- 성우 검색 결과 처리 ---
 filtered_va_groups = []
@@ -2362,65 +2942,71 @@ if new_va_search:
         raw_va_groups = fetch_va_groups(new_va_search)
         current_watched = st.session_state.watched_list or {}
         sort_choice = st.session_state.sort_by
-        
+
         for group in raw_va_groups:
             group_roles = []
-            for item in group['roles']:
-                if not s_adult and item.get('isAdult'): continue
-                if s_year is not None and item.get('seasonYear') != s_year: continue
-                if s_season is not None and item.get('season') != s_season: continue
-                if s_genres:
-                    item_genres = item.get('genres', [])
-                    if not all(g in item_genres for g in s_genres): continue
-                if s_ex_genres:
-                    item_genres = item.get('genres', [])
-                    if any(eg in item_genres for eg in s_ex_genres): continue
+            for item in group["roles"]:
+                if not s_adult and item.get("isAdult"):
+                    continue
+                if s_year is not None and item.get("seasonYear") != s_year:
+                    continue
+                if s_season is not None and item.get("season") != s_season:
+                    continue
+                if s_genres and not all(g in item.get("genres", []) for g in s_genres):
+                    continue
+                if s_ex_genres and any(eg in item.get("genres", []) for eg in s_ex_genres):
+                    continue
                 if st.session_state.logged_in:
-                    m_id = item['anime_id']
+                    m_id = item["anime_id"]
                     is_w = m_id in current_watched
-                    w_status = current_watched.get(m_id, {}).get('status', 'watched') if is_w else None
-                    
-                    if only_w and (not is_w or w_status != 'watched'): continue
-                    if only_wish and (not is_w or w_status != 'wish'): continue
-                    if only_not_w and is_w: continue
-                        
+                    w_status = current_watched.get(m_id, {}).get("status", "watched") if is_w else None
+
+                    if only_w and (not is_w or w_status != "watched"):
+                        continue
+                    if only_wish and (not is_w or w_status != "wish"):
+                        continue
+                    if only_not_w and is_w:
+                        continue
+
                 group_roles.append(item)
-            
+
             if group_roles:
                 if sort_choice == "인기도순":
-                    group_roles.sort(key=lambda x: x.get('popularity', 0), reverse=True)
+                    group_roles.sort(key=lambda x: x.get("popularity", 0), reverse=True)
                 elif sort_choice == "평점순":
-                    group_roles.sort(key=lambda x: x.get('averageScore', 0) or 0, reverse=True)
+                    group_roles.sort(key=lambda x: x.get("averageScore", 0) or 0, reverse=True)
                 elif sort_choice == "방영일순":
-                    group_roles.sort(key=lambda x: (
-                        x.get('startDate', {}).get('year') or 0,
-                        x.get('startDate', {}).get('month') or 0,
-                        x.get('startDate', {}).get('day') or 0
-                    ), reverse=True)
+                    group_roles.sort(
+                        key=lambda x: (
+                            x.get("startDate", {}).get("year") or 0,
+                            x.get("startDate", {}).get("month") or 0,
+                            x.get("startDate", {}).get("day") or 0,
+                        ),
+                        reverse=True,
+                    )
                 elif sort_choice == "내 평점순":
-                    group_roles.sort(key=lambda x: (
-                        current_watched.get(x['anime_id'], {}).get('rating', 0),
-                        current_watched.get(x['anime_id'], {}).get('count', 1)
-                    ), reverse=True)
+                    group_roles.sort(
+                        key=lambda x: (
+                            current_watched.get(x["anime_id"], {}).get("rating", 0),
+                            current_watched.get(x["anime_id"], {}).get("count", 1),
+                        ),
+                        reverse=True,
+                    )
                 elif sort_choice == "시청 순서순":
-                    def get_va_sort_key(x):
-                        val = current_watched.get(x['anime_id'], {}).get('at')
-                        if val is None: return datetime.min
-                        if isinstance(val, str):
-                            try: return datetime.fromisoformat(val.replace('Z', '+00:00'))
-                            except: return datetime.min
-                        if hasattr(val, 'tzinfo') and val.tzinfo is not None:
-                            return val.replace(tzinfo=None)
-                        return val
-                    group_roles.sort(key=get_va_sort_key, reverse=True)
+                    group_roles.sort(
+                        key=lambda x: get_watch_at_sort_key(current_watched.get(x["anime_id"], {})),
+                        reverse=True,
+                    )
 
-                filtered_va_groups.append({
-                    "staff_id": group['staff_id'],
-                    "name_full": group['name_full'],
-                    "name_native": group['name_native'],
-                    "staff_image": group['staff_image'],
-                    "roles": group_roles
-                })
+                filtered_va_groups.append(
+                    {
+                        "staff_id": group["staff_id"],
+                        "name_full": group["name_full"],
+                        "name_native": group["name_native"],
+                        "staff_image": group["staff_image"],
+                        "roles": group_roles,
+                    }
+                )
 
 # --- 캐릭터 검색 결과 처리 ---
 filtered_character_groups = []
@@ -2432,35 +3018,60 @@ if new_char_search:
 
         for group in raw_character_groups:
             group_roles = []
-            for item in group['roles']:
-                if not s_adult and item.get('isAdult'): continue
-                if s_year is not None and item.get('seasonYear') != s_year: continue
-                if s_season is not None and item.get('season') != s_season: continue
-                if s_genres and not all(g in item.get('genres', []) for g in s_genres): continue
-                if s_ex_genres and any(eg in item.get('genres', []) for eg in s_ex_genres): continue
+            for item in group["roles"]:
+                if not s_adult and item.get("isAdult"):
+                    continue
+                if s_year is not None and item.get("seasonYear") != s_year:
+                    continue
+                if s_season is not None and item.get("season") != s_season:
+                    continue
+                if s_genres and not all(g in item.get("genres", []) for g in s_genres):
+                    continue
+                if s_ex_genres and any(eg in item.get("genres", []) for eg in s_ex_genres):
+                    continue
                 if st.session_state.logged_in:
-                    m_id = item['anime_id']
+                    m_id = item["anime_id"]
                     is_w = m_id in current_watched
-                    w_status = current_watched.get(m_id, {}).get('status', 'watched') if is_w else None
-                    if only_w and (not is_w or w_status != 'watched'): continue
-                    if only_wish and (not is_w or w_status != 'wish'): continue
-                    if only_not_w and is_w: continue
+                    w_status = current_watched.get(m_id, {}).get("status", "watched") if is_w else None
+                    if only_w and (not is_w or w_status != "watched"):
+                        continue
+                    if only_wish and (not is_w or w_status != "wish"):
+                        continue
+                    if only_not_w and is_w:
+                        continue
                 group_roles.append(item)
 
             if sort_choice == "인기도순":
-                group_roles.sort(key=lambda x: x.get('popularity', 0), reverse=True)
+                group_roles.sort(key=lambda x: x.get("popularity", 0), reverse=True)
             elif sort_choice == "평점순":
-                group_roles.sort(key=lambda x: x.get('averageScore', 0) or 0, reverse=True)
+                group_roles.sort(key=lambda x: x.get("averageScore", 0) or 0, reverse=True)
             elif sort_choice == "방영일순":
-                group_roles.sort(key=lambda x: (x.get('startDate', {}).get('year') or 0, x.get('startDate', {}).get('month') or 0, x.get('startDate', {}).get('day') or 0), reverse=True)
+                group_roles.sort(
+                    key=lambda x: (
+                        x.get("startDate", {}).get("year") or 0,
+                        x.get("startDate", {}).get("month") or 0,
+                        x.get("startDate", {}).get("day") or 0,
+                    ),
+                    reverse=True,
+                )
             elif sort_choice == "내 평점순":
-                group_roles.sort(key=lambda x: (current_watched.get(x['anime_id'], {}).get('rating', 0), current_watched.get(x['anime_id'], {}).get('count', 1)), reverse=True)
+                group_roles.sort(
+                    key=lambda x: (
+                        current_watched.get(x["anime_id"], {}).get("rating", 0),
+                        current_watched.get(x["anime_id"], {}).get("count", 1),
+                    ),
+                    reverse=True,
+                )
             elif sort_choice == "시청 순서순":
-                group_roles.sort(key=lambda x: current_watched.get(x['anime_id'], {}).get('at') or datetime.min, reverse=True)
+                group_roles.sort(
+                    key=lambda x: get_watch_at_sort_key(current_watched.get(x["anime_id"], {})),
+                    reverse=True,
+                )
 
             if group_roles:
-                group['roles'] = group_roles
-                filtered_character_groups.append(group)
+                updated_group = dict(group)
+                updated_group["roles"] = group_roles
+                filtered_character_groups.append(updated_group)
 
 # --- 제작사 전용 일괄 로드, 필터링 및 정렬 로직 ---
 filtered_studio_media = []
@@ -2468,62 +3079,152 @@ if new_studio_search:
     with st.spinner(f"'{new_studio_search}' 제작사 작품 일괄 검색 중..."):
         raw_studio_media = fetch_studio_media(new_studio_search)
         current_watched = st.session_state.watched_list or {}
-        
+
         for item in raw_studio_media:
-            if not s_adult and item.get('isAdult'): continue
-            if s_year is not None and item.get('seasonYear') != s_year: continue
-            if s_season is not None and item.get('season') != s_season: continue
-            if s_genres:
-                item_genres = item.get('genres', [])
-                if not all(g in item_genres for g in s_genres): continue
-            if s_ex_genres:
-                item_genres = item.get('genres', [])
-                if any(eg in item_genres for eg in s_ex_genres): continue
+            if not s_adult and item.get("isAdult"):
+                continue
+            if s_year is not None and item.get("seasonYear") != s_year:
+                continue
+            if s_season is not None and item.get("season") != s_season:
+                continue
+            if s_genres and not all(g in item.get("genres", []) for g in s_genres):
+                continue
+            if s_ex_genres and any(eg in item.get("genres", []) for eg in s_ex_genres):
+                continue
             if st.session_state.logged_in:
-                m_id = item['id']
+                m_id = item["id"]
                 is_w = m_id in current_watched
-                w_status = current_watched.get(m_id, {}).get('status', 'watched') if is_w else None
-                
-                if only_w and (not is_w or w_status != 'watched'): continue
-                if only_wish and (not is_w or w_status != 'wish'): continue
-                if only_not_w and is_w: continue
-                    
+                w_status = current_watched.get(m_id, {}).get("status", "watched") if is_w else None
+
+                if only_w and (not is_w or w_status != "watched"):
+                    continue
+                if only_wish and (not is_w or w_status != "wish"):
+                    continue
+                if only_not_w and is_w:
+                    continue
+
             filtered_studio_media.append(item)
 
         sort_choice = st.session_state.sort_by
         if sort_choice == "인기도순":
-            filtered_studio_media.sort(key=lambda x: x.get('popularity', 0), reverse=True)
+            filtered_studio_media.sort(key=lambda x: x.get("popularity", 0), reverse=True)
         elif sort_choice == "평점순":
-            filtered_studio_media.sort(key=lambda x: x.get('averageScore', 0) or 0, reverse=True)
+            filtered_studio_media.sort(key=lambda x: x.get("averageScore", 0) or 0, reverse=True)
         elif sort_choice == "방영일순":
-            filtered_studio_media.sort(key=lambda x: (
-                x.get('startDate', {}).get('year') or 0,
-                x.get('startDate', {}).get('month') or 0,
-                x.get('startDate', {}).get('day') or 0
-            ), reverse=True)
+            filtered_studio_media.sort(
+                key=lambda x: (
+                    x.get("startDate", {}).get("year") or 0,
+                    x.get("startDate", {}).get("month") or 0,
+                    x.get("startDate", {}).get("day") or 0,
+                ),
+                reverse=True,
+            )
         elif sort_choice == "내 평점순":
-            filtered_studio_media.sort(key=lambda x: (
-                current_watched.get(x['id'], {}).get('rating', 0),
-                current_watched.get(x['id'], {}).get('count', 1)
-            ), reverse=True)
+            filtered_studio_media.sort(
+                key=lambda x: (
+                    current_watched.get(x["id"], {}).get("rating", 0),
+                    current_watched.get(x["id"], {}).get("count", 1),
+                ),
+                reverse=True,
+            )
         elif sort_choice == "시청 순서순":
-            def get_studio_sort_key(x):
-                val = current_watched.get(x['id'], {}).get('at')
-                if val is None: return datetime.min
-                if isinstance(val, str):
-                    try: return datetime.fromisoformat(val.replace('Z', '+00:00'))
-                    except: return datetime.min
-                if hasattr(val, 'tzinfo') and val.tzinfo is not None:
-                    return val.replace(tzinfo=None)
-                return val
-            filtered_studio_media.sort(key=get_studio_sort_key, reverse=True)
+            filtered_studio_media.sort(
+                key=lambda x: get_watch_at_sort_key(current_watched.get(x["id"], {})),
+                reverse=True,
+            )
+
 
 # 7. 메인 화면 렌더링
+def render_anime_card_grid(items, key_prefix):
+    f_map = {
+        "TV": "TV",
+        "TV_SHORT": "TV (Short)",
+        "MOVIE": "영화",
+        "SPECIAL": "특별편",
+        "OVA": "OVA",
+        "ONA": "ONA",
+    }
+    s_map = {"WINTER": "1분기", "SPRING": "2분기", "SUMMER": "3분기", "FALL": "4분기"}
+    current_watched = st.session_state.watched_list or {}
+
+    for i in range(0, len(items), 4):
+        cols = st.columns(4)
+        chunk = items[i : i + 4]
+        for j, anime in enumerate(chunk):
+            a_id = anime["id"]
+            with cols[j]:
+                is_w = a_id in current_watched
+                w_data = current_watched.get(a_id, {}) if is_w else {}
+                status = w_data.get("status", "watched")
+
+                if is_w:
+                    if status == "wish":
+                        wish_ep = w_data.get("count", 0)
+                        wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
+                        badge_html = f'<div class="wish-badge">✓ 보관{safe_text(wish_ep_str)}</div>'
+                    elif status == "dropped":
+                        drop_ep = w_data.get("count", 0)
+                        ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
+                        badge_html = f'<div class="dropped-badge">✖ 하차{safe_text(ep_str)}</div>'
+                    else:
+                        user_rating = w_data.get("rating", 5.0)
+                        user_count = w_data.get("count", 1)
+                        count_str = f" ({user_count}회)" if user_count > 1 else ""
+                        badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
+                else:
+                    badge_html = '<div style="height:1.5rem; margin-bottom:5px;"></div>'
+
+                title = anime["title"]["native"] or anime["title"]["romaji"]
+                a_format = f_map.get(anime.get("format"), anime.get("format") or "Unknown")
+                a_year = anime.get("seasonYear") or "미정"
+                a_season = s_map.get(anime.get("season"), "")
+
+                raw_score = anime.get("averageScore")
+                if raw_score:
+                    score_5 = round(raw_score / 20, 1)
+                    stars = "★" * int(score_5) + "☆" * (5 - int(score_5))
+                    score_html = f"<div class='score-box'>{stars} {score_5}</div>"
+                else:
+                    score_html = "<div class='score-box' style='color:#bbb;'>☆☆☆☆☆ 0.0</div>"
+
+                user_comment = w_data.get("comment", "")
+                if is_w and user_comment:
+                    comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
+                else:
+                    comment_html = '<div class="empty-comment-box"></div>'
+
+                cover_img = (
+                    anime.get("coverImage", {}).get("extraLarge")
+                    or anime.get("coverImage", {}).get("large")
+                    or NO_IMG_PORTRAIT
+                )
+                st.image(cover_img, use_container_width=True)
+                st.markdown(
+                    f"""
+                <div class="anime-card-container">
+                    {badge_html}
+                    <div class='anime-title-box'>{safe_text(title)}</div>
+                    <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{safe_text(a_format)}</div>
+                    <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
+                    {score_html}
+                    {comment_html}
+                </div>
+                """,
+                    unsafe_allow_html=True,
+                )
+
+                btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
+                if st.button(btn_modal_label, key=f"{key_prefix}_{a_id}_{i}_{j}", use_container_width=True):
+                    show_anime_modal_dialog(anime)
+
+            st.write("")
+
+
 anime_list = st.session_state.all_media
 if new_va_search:
-    total_loaded = sum(len(g['roles']) for g in filtered_va_groups)
+    total_loaded = sum(len(g["roles"]) for g in filtered_va_groups)
 elif new_char_search:
-    total_loaded = sum(len(g['roles']) for g in filtered_character_groups)
+    total_loaded = sum(len(g["roles"]) for g in filtered_character_groups)
 elif new_studio_search:
     total_loaded = len(filtered_studio_media)
 else:
@@ -2534,19 +3235,28 @@ with h_col1:
     if st.session_state.is_random_mode:
         st.title(f"🎲 랜덤 추천 결과 ({total_loaded}개)", anchor=False)
     elif new_va_search:
-        st.title(f"🎙️ 성우 '{new_va_search}' 검색 결과 ({len(filtered_va_groups)}명 / 총 {total_loaded}개)", anchor=False)
+        st.title(
+            f"🎙️ 성우 '{new_va_search}' 검색 결과 ({len(filtered_va_groups)}명 / 총 {total_loaded}개)",
+            anchor=False,
+        )
     elif new_char_search:
-        st.title(f"👤 캐릭터 '{new_char_search}' 검색 결과 ({len(filtered_character_groups)}명 / 총 {total_loaded}개)", anchor=False)
+        st.title(
+            f"👤 캐릭터 '{new_char_search}' 검색 결과 ({len(filtered_character_groups)}명 / 총 {total_loaded}개)",
+            anchor=False,
+        )
     elif new_studio_search:
         st.title(f"🏢 '{new_studio_search}' 제작 작품 ({total_loaded}개)", anchor=False)
     elif new_search:
         st.title(f"🔍 '{new_search}' 검색 결과 ({total_loaded}개)", anchor=False)
     else:
-        title_parts = [] 
-        if s_year: title_parts.append(str(s_year))
-        if s_season_label != "전체": title_parts.append(s_season_label)
+        title_parts = []
+        if s_year:
+            title_parts.append(str(s_year))
+        if s_season_label != "전체":
+            title_parts.append(s_season_label)
         title_text = " ".join(title_parts) if title_parts else "전체 목록"
         st.title(f"📅 {title_text} Archive ({total_loaded}개)", anchor=False)
+
 with h_col2:
     st.write("<div style='height: 20px;'></div>", unsafe_allow_html=True)
     if not st.session_state.is_random_mode:
@@ -2555,12 +3265,24 @@ with h_col2:
         if current_sort not in available_sorts:
             current_sort = available_sorts[0]
             st.session_state.sort_by = current_sort
-            
-        st.selectbox("정렬 방식", available_sorts, 
-                     index=available_sorts.index(current_sort), 
-                     key="sort_selector",
-                     on_change=lambda: st.session_state.update({"sort_by": st.session_state.sort_selector}),
-                     label_visibility="collapsed")
+
+        def on_sort_change():
+            chosen = st.session_state.sort_selector
+            st.session_state.sort_by = chosen
+            if chosen == "인기도순":
+                if "sort" in st.query_params:
+                    del st.query_params["sort"]
+            else:
+                st.query_params["sort"] = chosen
+
+        st.selectbox(
+            "정렬 방식",
+            available_sorts,
+            index=available_sorts.index(current_sort),
+            key="sort_selector",
+            on_change=on_sort_change,
+            label_visibility="collapsed",
+        )
 
 st.divider()
 
@@ -2570,10 +3292,15 @@ if new_va_search:
         st.info("조건에 맞는 성우의 출연 정보가 없습니다.")
     else:
         for g_idx, group in enumerate(filtered_va_groups):
-            avatar_html = f'<img src="{safe_text(group["staff_image"])}" class="va-section-avatar" />' if group["staff_image"] else ''
-            native_info = f"({safe_text(group['name_native'])})" if group['name_native'] else ""
-            
-            st.markdown(f"""
+            avatar_html = (
+                f'<img src="{safe_text(group["staff_image"])}" class="va-section-avatar" />'
+                if group["staff_image"]
+                else ""
+            )
+            native_info = f"({safe_text(group['name_native'])})" if group["name_native"] else ""
+
+            st.markdown(
+                f"""
             <div class="va-section-header">
                 {avatar_html}
                 <div>
@@ -2581,25 +3308,34 @@ if new_va_search:
                     <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
                 </div>
             </div>
-            """, unsafe_allow_html=True)
-            
-            roles = group['roles']
+            """,
+                unsafe_allow_html=True,
+            )
+
+            roles = group["roles"]
             for i in range(0, len(roles), 6):
                 cols = st.columns(6)
-                chunk = roles[i:i+6]
+                chunk = roles[i : i + 6]
                 for j, item in enumerate(chunk):
                     with cols[j]:
-                        st.markdown(f"""
+                        st.markdown(
+                            f"""
                         <div class="va-role-card">
                             <img src="{safe_text(item['char_img'])}" class="va-char-bg" />
                             <img src="{safe_text(item['anime_cover'])}" class="va-media-thumb" title="{safe_text(item['anime_title'])}" />
                         </div>
                         <div class="va-role-title" title="{safe_text(item['char_name'])}">{safe_text(item['char_name'])}</div>
                         <div class="va-char-title" title="{safe_text(item['anime_title'])}">{safe_text(item['anime_title'])}</div>
-                        """, unsafe_allow_html=True)
-                        
-                        if st.button("작품 검색", key=f"btn_character_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
-                            st.session_state.pending_title_search = item['anime_title']
+                        """,
+                            unsafe_allow_html=True,
+                        )
+
+                        if st.button(
+                            "작품 검색",
+                            key=f"btn_va_media_{g_idx}_{item['anime_id']}_{i}_{j}",
+                            use_container_width=True,
+                        ):
+                            st.session_state.pending_title_search = item["anime_title"]
                             st.rerun()
                 st.write("")
             st.write("---")
@@ -2610,14 +3346,19 @@ elif new_char_search:
         st.info("조건에 맞는 캐릭터의 출연 작품 정보가 없습니다.")
     else:
         for g_idx, group in enumerate(filtered_character_groups):
-            avatar_html = f'<img src="{safe_text(group["character_image"])}" class="va-section-avatar" />' if group.get("character_image") else ''
-            native_info = f"({safe_text(group['name_native'])})" if group.get('name_native') else ""
-            first_anime_id = group['roles'][0]['anime_id'] if group.get('roles') else None
-            va_name = get_character_va_name(group.get('character_id'), first_anime_id)
+            avatar_html = (
+                f'<img src="{safe_text(group["character_image"])}" class="va-section-avatar" />'
+                if group.get("character_image")
+                else ""
+            )
+            native_info = f"({safe_text(group['name_native'])})" if group.get("name_native") else ""
+            first_anime_id = group["roles"][0]["anime_id"] if group.get("roles") else None
+            va_name = get_character_va_name(group.get("character_id"), first_anime_id)
 
             hdr_col1, hdr_col2 = st.columns([6, 2])
             with hdr_col1:
-                st.markdown(f"""
+                st.markdown(
+                    f"""
                 <div class="va-section-header" style="margin-top: 15px; margin-bottom: 12px;">
                     {avatar_html}
                     <div>
@@ -2625,33 +3366,47 @@ elif new_char_search:
                         <div class="va-section-sub">출연작 {len(group['roles'])}개</div>
                     </div>
                 </div>
-                """, unsafe_allow_html=True)
+                """,
+                    unsafe_allow_html=True,
+                )
             with hdr_col2:
                 st.write("<div style='height: 22px;'></div>", unsafe_allow_html=True)
                 if va_name:
-                    if st.button(f"🎙️ 성우 검색 ({va_name})", key=f"btn_char_to_va_{g_idx}_{group.get('character_id', g_idx)}", use_container_width=True):
-                        st.query_params.clear()
-                        st.query_params["va"] = va_name
-                        st.session_state.all_media = []
-                        st.session_state.page = 1
-                        st.rerun()
+                    if st.button(
+                        f"🎙️ 성우 검색 ({va_name})",
+                        key=f"btn_char_to_va_{g_idx}_{group.get('character_id', g_idx)}",
+                        use_container_width=True,
+                    ):
+                        queue_filter_update(clear_all=True, va=va_name)
                 else:
-                    st.button("🎙️ 성우 정보 없음", key=f"btn_char_no_va_{g_idx}_{group.get('character_id', g_idx)}", disabled=True, use_container_width=True)
+                    st.button(
+                        "🎙️ 성우 정보 없음",
+                        key=f"btn_char_no_va_{g_idx}_{group.get('character_id', g_idx)}",
+                        disabled=True,
+                        use_container_width=True,
+                    )
 
-            roles = group['roles']
+            roles = group["roles"]
             for i in range(0, len(roles), 6):
                 cols = st.columns(6)
-                for j, item in enumerate(roles[i:i+6]):
+                for j, item in enumerate(roles[i : i + 6]):
                     with cols[j]:
-                        st.markdown(f"""
+                        st.markdown(
+                            f"""
                         <div class="va-role-card">
                             <img src="{safe_text(item['anime_cover'])}" class="va-char-bg" title="{safe_text(item['anime_title'])}" />
                         </div>
                         <div class="va-role-title" title="{safe_text(item['char_name'])}">{safe_text(item['char_name'])}</div>
                         <div class="va-char-title" title="{safe_text(item['anime_title'])}">{safe_text(item['anime_title'])}</div>
-                        """, unsafe_allow_html=True)
-                        if st.button("작품 검색", key=f"btn_va_media_{g_idx}_{item['anime_id']}_{i}_{j}", use_container_width=True):
-                            st.session_state.pending_title_search = item['anime_title']
+                        """,
+                            unsafe_allow_html=True,
+                        )
+                        if st.button(
+                            "작품 검색",
+                            key=f"btn_character_media_{g_idx}_{item['anime_id']}_{i}_{j}",
+                            use_container_width=True,
+                        ):
+                            st.session_state.pending_title_search = item["anime_title"]
                             st.rerun()
                 st.write("")
             st.write("---")
@@ -2661,148 +3416,14 @@ elif new_studio_search:
     if not filtered_studio_media:
         st.info("조건에 맞는 제작사의 작품 정보가 없습니다.")
     else:
-        for i in range(0, len(filtered_studio_media), 4):
-            cols = st.columns(4)
-            chunk = filtered_studio_media[i:i+4]
-            for j, anime in enumerate(chunk):
-                a_id = anime['id']
-                current_watched = st.session_state.watched_list or {}
-                with cols[j]:
-                    is_w = a_id in current_watched
-                    w_data = current_watched.get(a_id, {}) if is_w else {}
-                    status = w_data.get("status", "watched")
-                    
-                    if is_w:
-                        if status == "wish":
-                            wish_ep = w_data.get("count", 0)
-                            wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                            badge_html = f'<div class="wish-badge">✓ 보관{safe_text(wish_ep_str)}</div>'
-                        elif status == "dropped":
-                            drop_ep = w_data.get("count", 0)
-                            ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
-                            badge_html = f'<div class="dropped-badge">✖ 하차{safe_text(ep_str)}</div>'
-                        else:
-                            user_rating = w_data.get("rating", 5.0)
-                            user_count = w_data.get("count", 1)
-                            count_str = f" ({user_count}회)" if user_count > 1 else ""
-                            badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
-                    else:
-                        badge_html = '<div style="height:1.5rem; margin-bottom:5px;"></div>'
-
-                    title = anime['title']['native'] or anime['title']['romaji']
-                    f_map = {"TV": "TV", "TV_SHORT": "TV (Short)", "MOVIE": "영화", "SPECIAL": "특별편", "OVA": "OVA", "ONA": "ONA"}
-                    a_format = f_map.get(anime.get('format'), anime.get('format') or "Unknown")
-                    
-                    s_map = {"WINTER": "1분기", "SPRING": "2분기", "SUMMER": "3분기", "FALL": "4분기"}
-                    a_year = anime.get('seasonYear') or "미정"
-                    a_season = s_map.get(anime.get('season'), "")
-                    
-                    raw_score = anime.get('averageScore')
-                    if raw_score:
-                        score_5 = round(raw_score / 20, 1)
-                        stars = "★" * int(score_5) + "☆" * (5 - int(score_5))
-                        score_html = f"<div class='score-box'>{stars} {score_5}</div>"
-                    else:
-                        score_html = "<div class='score-box' style='color:#bbb;'>☆☆☆☆☆ 0.0</div>"
-
-                    user_comment = w_data.get("comment", "")
-                    if is_w and user_comment:
-                        comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
-                    else:
-                        comment_html = '<div class="empty-comment-box"></div>'
-
-                    cover_img = anime.get('coverImage', {}).get('extraLarge') or anime.get('coverImage', {}).get('large')
-                    st.image(cover_img, use_container_width=True)
-                    st.markdown(f"""
-                    <div class="anime-card-container">
-                        {badge_html}
-                        <div class='anime-title-box'>{safe_text(title)}</div>
-                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{safe_text(a_format)}</div>
-                        <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
-                        {score_html}
-                        {comment_html}
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                    btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
-                    if st.button(btn_modal_label, key=f"btn_st_open_dlg_{a_id}_{i}_{j}", use_container_width=True):
-                        show_anime_modal_dialog(anime)
-
-                st.write("")
+        render_anime_card_grid(filtered_studio_media, key_prefix="btn_st_open_dlg")
 
 # --- 일반 애니 목록 화면 ---
 else:
-    if not anime_list: 
+    if not anime_list:
         st.info("데이터가 없습니다.")
     else:
-        for i in range(0, len(anime_list), 4):
-            cols = st.columns(4)
-            chunk = anime_list[i:i+4]
-            for j, anime in enumerate(chunk):
-                a_id = anime['id']
-                current_watched = st.session_state.watched_list or {}
-                with cols[j]:
-                    is_w = a_id in current_watched
-                    w_data = current_watched.get(a_id, {}) if is_w else {}
-                    status = w_data.get("status", "watched")
-                    
-                    if is_w:
-                        if status == "wish":
-                            wish_ep = w_data.get("count", 0)
-                            wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                            badge_html = f'<div class="wish-badge">✓ 보관{safe_text(wish_ep_str)}</div>'
-                        elif status == "dropped":
-                            drop_ep = w_data.get("count", 0)
-                            ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
-                            badge_html = f'<div class="dropped-badge">✖ 하차{safe_text(ep_str)}</div>'
-                        else:
-                            user_rating = w_data.get("rating", 5.0)
-                            user_count = w_data.get("count", 1)
-                            count_str = f" ({user_count}회)" if user_count > 1 else ""
-                            badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
-                    else:
-                        badge_html = '<div style="height:1.5rem; margin-bottom:5px;"></div>'
-
-                    title = anime['title']['native'] or anime['title']['romaji']
-                    f_map = {"TV": "TV", "TV_SHORT": "TV (Short)", "MOVIE": "영화", "SPECIAL": "특별편", "OVA": "OVA", "ONA": "ONA"}
-                    a_format = f_map.get(anime.get('format'), anime.get('format') or "Unknown")
-                    
-                    s_map = {"WINTER": "1분기", "SPRING": "2분기", "SUMMER": "3분기", "FALL": "4분기"}
-                    a_year = anime.get('seasonYear') or "미정"
-                    a_season = s_map.get(anime.get('season'), "")
-                    
-                    raw_score = anime.get('averageScore')
-                    if raw_score:
-                        score_5 = round(raw_score / 20, 1)
-                        stars = "★" * int(score_5) + "☆" * (5 - int(score_5))
-                        score_html = f"<div class='score-box'>{stars} {score_5}</div>"
-                    else:
-                        score_html = "<div class='score-box' style='color:#bbb;'>☆☆☆☆☆ 0.0</div>"
-
-                    user_comment = w_data.get("comment", "")
-                    if is_w and user_comment:
-                        comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
-                    else:
-                        comment_html = '<div class="empty-comment-box"></div>'
-
-                    cover_img = anime.get('coverImage', {}).get('extraLarge') or anime.get('coverImage', {}).get('large')
-                    st.image(cover_img, use_container_width=True)
-                    st.markdown(f"""
-                    <div class="anime-card-container">
-                        {badge_html}
-                        <div class='anime-title-box'>{safe_text(title)}</div>
-                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{safe_text(a_format)}</div>
-                        <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
-                        {score_html}
-                        {comment_html}
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                    btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
-                    if st.button(btn_modal_label, key=f"btn_open_dlg_{a_id}", use_container_width=True):
-                        show_anime_modal_dialog(anime)
-
-                st.write("") 
+        render_anime_card_grid(anime_list, key_prefix="btn_open_dlg")
 
         # 하단 네비게이션 로직
         st.write("---")
@@ -2811,28 +3432,41 @@ else:
                 with st.spinner("새로운 랜덤 작품 찾는 중..."):
                     target_ids = None
                     exclude_ids = None
+                    exclude_id_set = None
                     current_watched = st.session_state.watched_list or {}
-                    
+
                     if only_w:
-                        target_ids = [aid for aid, info in current_watched.items() if info.get('status', 'watched') == 'watched' and info.get('rating', 0) >= s_rating]
-                        if not target_ids: target_ids = [0]
-                        else: target_ids = target_ids[:500]
-                    
-                    if only_not_w:
-                        exclude_ids = list(current_watched.keys())
-                        if exclude_ids: exclude_ids = exclude_ids[:500]
+                        target_ids = [
+                            aid
+                            for aid, info in current_watched.items()
+                            if info.get("status", "watched") == "watched"
+                            and info.get("rating", 0) >= s_rating
+                        ]
+                        target_ids = target_ids[:500] if target_ids else [0]
+                    elif only_wish:
+                        target_ids = [
+                            aid for aid, info in current_watched.items() if info.get("status") == "wish"
+                        ]
+                        target_ids = target_ids[:500] if target_ids else [0]
+                    elif only_not_w:
+                        exclude_id_set = set(current_watched.keys())
+                        exclude_ids = list(exclude_id_set)[:500] if exclude_id_set else None
 
                     new_random = fetch_random_anime(
-                        s_year, s_season, s_genres, s_ex_genres,
+                        s_year,
+                        s_season,
+                        s_genres,
+                        s_ex_genres,
                         new_search if new_search else None,
                         ids=target_ids,
                         exclude_ids=exclude_ids,
-                        include_adult=s_adult
+                        include_adult=s_adult,
+                        exclude_id_set=exclude_id_set,
                     )
                     if new_random:
-                        existing_ids = {m['id'] for m in st.session_state.all_media}
-                        for item in new_random['media']:
-                            if item['id'] not in existing_ids:
+                        existing_ids = {m["id"] for m in st.session_state.all_media}
+                        for item in new_random["media"]:
+                            if item["id"] not in existing_ids:
                                 st.session_state.all_media.append(item)
                         st.rerun()
                     else:

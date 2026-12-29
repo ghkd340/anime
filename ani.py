@@ -48,10 +48,27 @@ st.markdown(
     """
 <style>
     .main .block-container { padding-top: 2rem; }
-    .main [data-testid="stImage"] img {
-        width: 100% !important; height: 500px !important;
-        object-fit: cover !important; border-radius: 12px;
+    .anime-poster-wrap {
+        width: 100%;
+        height: 500px;
+        border-radius: 12px;
+        overflow: hidden;
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        background-color: #1e232d;
+        margin-bottom: 12px;
+    }
+    .anime-poster-img {
+        width: 100% !important;
+        height: 100% !important;
+        object-fit: cover !important;
+        display: block;
+        border-radius: 0 !important;
+    }
+    .badge-slot {
+        height: 1.6rem;
+        margin-bottom: 6px;
+        display: flex;
+        align-items: center;
     }
     .anime-title-box {
         margin-top: 15px !important; height: 3.5rem !important;
@@ -3219,18 +3236,19 @@ def render_anime_card_grid(items, key_prefix):
                     if status == "wish":
                         wish_ep = w_data.get("count", 0)
                         wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                        badge_html = f'<div class="wish-badge">✓ 보관{safe_text(wish_ep_str)}</div>'
+                        badge_inner = f'<div class="wish-badge" style="margin-bottom:0;">✓ 보관{safe_text(wish_ep_str)}</div>'
                     elif status == "dropped":
                         drop_ep = w_data.get("count", 0)
                         ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
-                        badge_html = f'<div class="dropped-badge">✖ 하차{safe_text(ep_str)}</div>'
+                        badge_inner = f'<div class="dropped-badge" style="margin-bottom:0;">✖ 하차{safe_text(ep_str)}</div>'
                     else:
                         user_rating = w_data.get("rating", 5.0)
                         user_count = w_data.get("count", 1)
                         count_str = f" ({user_count}회)" if user_count > 1 else ""
-                        badge_html = f'<div class="watched-badge">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
+                        badge_inner = f'<div class="watched-badge" style="margin-bottom:0;">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
                 else:
-                    badge_html = '<div style="height:1.5rem; margin-bottom:5px;"></div>'
+                    badge_inner = ""
+                badge_html = f'<div class="badge-slot">{badge_inner}</div>'
 
                 title = anime["title"]["native"] or anime["title"]["romaji"]
                 a_format = f_map.get(anime.get("format"), anime.get("format") or "Unknown")
@@ -3256,13 +3274,15 @@ def render_anime_card_grid(items, key_prefix):
                     or anime.get("coverImage", {}).get("large")
                     or NO_IMG_PORTRAIT
                 )
-                st.image(cover_img, use_container_width=True)
                 st.markdown(
                     f"""
+                <div class="anime-poster-wrap">
+                    <img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />
+                </div>
                 <div class="anime-card-container">
                     {badge_html}
                     <div class='anime-title-box'>{safe_text(title)}</div>
-                    <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px;'>{safe_text(a_format)}</div>
+                    <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px; height: 1.1rem; line-height: 1.1rem;'>{safe_text(a_format)}</div>
                     <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
                     {score_html}
                     {comment_html}

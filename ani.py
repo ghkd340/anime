@@ -3570,7 +3570,7 @@ else:
             else:
                 st.info("모든 작품을 불러왔습니다.")
 
-# --- 모든 필터·정렬 쿼리 파라미터 확정 후 브라우저 히스토리 동기화 ---
+# --- 모바일 입력 UX, 탭 제목, URL 변경 시 새로고침 동기화 ---
 _auth_qp_keys = {"code", "state", "scope", "authuser", "prompt", "iss", "logout"}
 _clean_qp = {
     k: st.query_params[k]
@@ -3642,27 +3642,6 @@ st.components.v1.html(
             observer.observe(window.parent.document.body, {{ childList: true, subtree: true }});
         }}
 
-        function getCleanBasePath(win) {{
-            const p = win.location.pathname || "/";
-            if (p === "/~/+/" || p.startsWith("/~/+/")) {{
-                return "/";
-            }}
-            return p;
-        }}
-
-        function normSearch(s) {{
-            if (!s) return "";
-            const sp = new URLSearchParams(s);
-            const sorted = new URLSearchParams();
-            Array.from(sp.keys()).sort().forEach(k => {{
-                if (["code", "state", "scope", "authuser", "prompt", "iss", "logout"].includes(k)) return;
-                const val = sp.get(k);
-                if (val) sorted.set(k, val);
-            }});
-            const str = sorted.toString();
-            return str ? "?" + str : "";
-        }}
-
         let targetWin = window.parent;
         try {{
             if (window.top && window.top.location && window.top.location.href) {{
@@ -3672,56 +3651,15 @@ st.components.v1.html(
             targetWin = window.parent;
         }}
 
-        const serverSearch = normSearch({_curr_search_js});
-        const pageTitle = {_page_title_js};
         try {{
-            targetWin.document.title = pageTitle;
+            targetWin.document.title = {_page_title_js};
         }} catch (e) {{}}
 
-        // 1) 최초 1회만 현재 엔트리에 state 태깅 (중복 엔트리 생성 방지)
-        if (!targetWin.__animeHistoryReady) {{
-            targetWin.__animeHistoryReady = true;
-            targetWin.__animeLastNorm = serverSearch;
-            try {{
-                const basePath = getCleanBasePath(targetWin);
-                targetWin.history.replaceState({{ animeSearch: serverSearch }}, pageTitle, basePath + serverSearch);
-            }} catch (e) {{}}
-        }} else if (serverSearch !== targetWin.__animeLastNorm) {{
-            targetWin.__animeLastNorm = serverSearch;
-            try {{
-                const basePath = getCleanBasePath(targetWin);
-                const currTopNorm = normSearch(targetWin.location.search || "");
-                // 이미 같은 URL로 pop/이동된 상태라면 replaceState만, 새 필터 변경이면 pushState 1회
-                if (currTopNorm === serverSearch) {{
-                    targetWin.history.replaceState({{ animeSearch: serverSearch }}, pageTitle, basePath + serverSearch);
-                }} else {{
-                    targetWin.history.pushState({{ animeSearch: serverSearch }}, pageTitle, basePath + serverSearch);
-                }}
-            }} catch (e) {{}}
-        }}
-
-        // 2) 크롬 뒤로/앞으로 가기 시 바뀐 쿼리로 실제 페이지(파이썬 앱) 재실행
+        // 브라우저 뒤로/앞으로 가기 시에만 현재 URL 그대로 리로드 (히스토리 스택을 임의로 덮어쓰지 않음)
         if (!targetWin.__animePopListenerAttached) {{
             targetWin.__animePopListenerAttached = true;
-            targetWin.addEventListener('popstate', (e) => {{
-                const basePath = getCleanBasePath(targetWin);
-                const stateSearch = (e.state && typeof e.state.animeSearch === "string")
-                    ? normSearch(e.state.animeSearch)
-                    : null;
-                const urlSearch = normSearch(targetWin.location.search || "");
-                const destSearch = stateSearch !== null ? stateSearch : urlSearch;
-
-                if (destSearch === targetWin.__animeLastNorm) {{
-                    return;
-                }}
-                targetWin.__animeLastNorm = destSearch;
-
-                // 앞으로 가기 스택을 유지한 채 바뀐 URL 기준으로 즉시 다시 로드
-                if (urlSearch !== destSearch) {{
-                    targetWin.location.replace(basePath + destSearch);
-                }} else {{
-                    targetWin.location.reload();
-                }}
+            targetWin.addEventListener('popstate', () => {{
+                targetWin.location.reload();
             }});
         }}
     </script>

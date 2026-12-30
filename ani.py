@@ -64,6 +64,11 @@ st.markdown(
         display: block;
         border-radius: 0 !important;
     }
+    [data-testid="stSelectbox"] input,
+    [data-testid="stMultiSelect"] input {
+        caret-color: transparent !important;
+        cursor: pointer !important;
+    }
     .badge-slot {
         height: 1.6rem;
         margin-bottom: 6px;
@@ -3824,6 +3829,8 @@ st.components.v1.html(
                         input.setAttribute('inputmode', 'none');
                         input.setAttribute('readonly', 'true');
                         input.style.cursor = 'pointer';
+                        input.style.caretColor = 'transparent';
+                        input.style.userSelect = 'none';
                     }
                 }
             });

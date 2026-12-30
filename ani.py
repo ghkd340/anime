@@ -3734,6 +3734,65 @@ st.components.v1.html(
             const observer = new MutationObserver(() => setupInputs());
             observer.observe(window.parent.document.body, { childList: true, subtree: true });
         }
+
+        // 모바일 스와이프 제스처로 사이드바 열기(오른쪽 스와이프) / 닫기(왼쪽 스와이프)
+        if (!window.parent.__animeSwipeAttached) {
+            window.parent.__animeSwipeAttached = true;
+            const doc = window.parent.document;
+            let startX = 0;
+            let startY = 0;
+            let ignoreSwipe = false;
+
+            const isSidebarOpen = () => {
+                const sb = doc.querySelector('section[data-testid="stSidebar"]');
+                return sb ? sb.getAttribute('aria-expanded') === 'true' : false;
+            };
+
+            const openSidebar = () => {
+                const btn =
+                    doc.querySelector('[data-testid="stExpandSidebarButton"]') ||
+                    doc.querySelector('[data-testid="collapsedControl"] button') ||
+                    doc.querySelector('[data-testid="collapsedControl"]');
+                if (btn) btn.click();
+            };
+
+            const closeSidebar = () => {
+                const btn =
+                    doc.querySelector('[data-testid="stSidebarCollapseButton"] button') ||
+                    doc.querySelector('[data-testid="stSidebarCollapseButton"]') ||
+                    doc.querySelector('section[data-testid="stSidebar"] button[kind="headerNoPadding"]');
+                if (btn) btn.click();
+            };
+
+            doc.addEventListener('touchstart', (e) => {
+                if (e.touches.length !== 1) {
+                    ignoreSwipe = true;
+                    return;
+                }
+                const target = e.target;
+                ignoreSwipe = !!(target && target.closest && target.closest(
+                    'input, textarea, [data-baseweb="slider"], [role="dialog"], [data-testid="stPopoverBody"], .user-comment-box'
+                ));
+                startX = e.touches[0].clientX;
+                startY = e.touches[0].clientY;
+            }, { passive: true });
+
+            doc.addEventListener('touchend', (e) => {
+                if (ignoreSwipe || !e.changedTouches || e.changedTouches.length !== 1) return;
+                const dx = e.changedTouches[0].clientX - startX;
+                const dy = e.changedTouches[0].clientY - startY;
+
+                // 세로 스크롤 중 오작동 방지: 수평 이동 70px 이상 & 세로 이동의 1.5배 초과
+                if (Math.abs(dx) < 70 || Math.abs(dx) <= Math.abs(dy) * 1.5) return;
+
+                const open = isSidebarOpen();
+                if (!open && dx > 0) {
+                    openSidebar();
+                } else if (open && dx < 0) {
+                    closeSidebar();
+                }
+            }, { passive: true });
+        }
     </script>
 """,
     height=0,

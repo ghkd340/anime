@@ -3837,23 +3837,43 @@ st.components.v1.html(
         }
 
         // 모바일 스와이프 제스처로 사이드바 열기(오른쪽 스와이프) / 닫기(왼쪽 스와이프)
-        if (!window.parent.__animeSwipeAttached) {
-            window.parent.__animeSwipeAttached = true;
-            const doc = window.parent.document;
+        // Streamlit rerun 시 이전 iframe이 해제되며 리스너가 죽는 현상을 막기 위해 기존 리스너를 제거하고 다시 등록합니다.
+        (() => {
+            const pWin = window.parent;
+            const doc = pWin.document;
+
+            if (pWin.__animeSwipeState) {
+                const prev = pWin.__animeSwipeState;
+                try {
+                    prev.doc.removeEventListener('touchstart', prev.onStart, true);
+                    prev.doc.removeEventListener('touchend', prev.onEnd, true);
+                    prev.doc.removeEventListener('touchcancel', prev.onCancel, true);
+                } catch (_) {}
+            }
+
             let startX = 0;
             let startY = 0;
-            let ignoreSwipe = false;
+            let startTime = 0;
+            let isTracking = false;
+            let activeTouchId = null;
 
             const isSidebarOpen = () => {
                 const sb = doc.querySelector('section[data-testid="stSidebar"]');
-                return sb ? sb.getAttribute('aria-expanded') === 'true' : false;
+                if (!sb) return false;
+                const expanded = sb.getAttribute('aria-expanded');
+                if (expanded === 'true') return true;
+                if (expanded === 'false') return false;
+                const rect = sb.getBoundingClientRect();
+                return rect.width > 50 && rect.right > 50;
             };
 
             const openSidebar = () => {
                 const btn =
+                    doc.querySelector('[data-testid="stExpandSidebarButton"] button') ||
                     doc.querySelector('[data-testid="stExpandSidebarButton"]') ||
                     doc.querySelector('[data-testid="collapsedControl"] button') ||
-                    doc.querySelector('[data-testid="collapsedControl"]');
+                    doc.querySelector('[data-testid="collapsedControl"]') ||
+                    doc.querySelector('button[aria-label*="sidebar" i]');
                 if (btn) btn.click();
             };
 
@@ -3861,27 +3881,59 @@ st.components.v1.html(
                 const btn =
                     doc.querySelector('[data-testid="stSidebarCollapseButton"] button') ||
                     doc.querySelector('[data-testid="stSidebarCollapseButton"]') ||
-                    doc.querySelector('section[data-testid="stSidebar"] button[kind="headerNoPadding"]');
+                    doc.querySelector('section[data-testid="stSidebar"] button[data-testid="baseButton-headerNoPadding"]') ||
+                    doc.querySelector('section[data-testid="stSidebar"] button[kind="headerNoPadding"]') ||
+                    doc.querySelector('section[data-testid="stSidebar"] button[aria-label*="collapse" i]');
                 if (btn) btn.click();
             };
 
-            doc.addEventListener('touchstart', (e) => {
-                if (e.touches.length !== 1) {
-                    ignoreSwipe = true;
+            const resetTouch = () => {
+                isTracking = false;
+                activeTouchId = null;
+            };
+
+            const onStart = (e) => {
+                if (!e.touches || e.touches.length !== 1) {
+                    resetTouch();
                     return;
                 }
                 const target = e.target;
-                ignoreSwipe = !!(target && target.closest && target.closest(
+                if (target && target.closest && target.closest(
                     'input, textarea, [data-baseweb="slider"], [role="dialog"], [data-testid="stPopoverBody"], .user-comment-box'
-                ));
-                startX = e.touches[0].clientX;
-                startY = e.touches[0].clientY;
-            }, { passive: true });
+                )) {
+                    resetTouch();
+                    return;
+                }
+                const t = e.touches[0];
+                activeTouchId = t.identifier;
+                startX = t.clientX;
+                startY = t.clientY;
+                startTime = Date.now();
+                isTracking = true;
+            };
 
-            doc.addEventListener('touchend', (e) => {
-                if (ignoreSwipe || !e.changedTouches || e.changedTouches.length !== 1) return;
-                const dx = e.changedTouches[0].clientX - startX;
-                const dy = e.changedTouches[0].clientY - startY;
+            const onCancel = () => {
+                resetTouch();
+            };
+
+            const onEnd = (e) => {
+                if (!isTracking || !e.changedTouches) {
+                    resetTouch();
+                    return;
+                }
+                let t = null;
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    if (e.changedTouches[i].identifier === activeTouchId) {
+                        t = e.changedTouches[i];
+                        break;
+                    }
+                }
+                const elapsed = Date.now() - startTime;
+                resetTouch();
+                if (!t || elapsed > 1000) return;
+
+                const dx = t.clientX - startX;
+                const dy = t.clientY - startY;
 
                 // 세로 스크롤 중 오작동 방지: 수평 이동 70px 이상 & 세로 이동의 1.5배 초과
                 if (Math.abs(dx) < 70 || Math.abs(dx) <= Math.abs(dy) * 1.5) return;
@@ -3892,8 +3944,14 @@ st.components.v1.html(
                 } else if (open && dx < 0) {
                     closeSidebar();
                 }
-            }, { passive: true });
-        }
+            };
+
+            doc.addEventListener('touchstart', onStart, { passive: true, capture: true });
+            doc.addEventListener('touchend', onEnd, { passive: true, capture: true });
+            doc.addEventListener('touchcancel', onCancel, { passive: true, capture: true });
+
+            pWin.__animeSwipeState = { doc, onStart, onEnd, onCancel };
+        })();
     </script>
 """,
     height=0,

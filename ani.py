@@ -70,6 +70,57 @@ st.markdown(
         display: flex;
         align-items: center;
     }
+    [class*="st-key-wish_row_"] {
+        max-width: 320px !important;
+        margin: 0 auto 6px auto !important;
+        height: 1.6rem !important;
+        min-height: 1.6rem !important;
+        max-height: 1.6rem !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    [class*="st-key-wish_row_"] [data-testid="stHorizontalBlock"] {
+        gap: 4px !important;
+        align-items: center !important;
+        flex-wrap: nowrap !important;
+        width: 100% !important;
+        margin: 0 !important;
+    }
+    [class*="st-key-wish_row_"] [data-testid="stColumn"] {
+        min-width: 0 !important;
+        padding: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    [class*="st-key-wish_row_"] [data-testid="stVerticalBlock"],
+    [class*="st-key-wish_row_"] [data-testid="stElementContainer"],
+    [class*="st-key-wish_row_"] .element-container {
+        margin: 0 !important;
+        padding: 0 !important;
+        gap: 0 !important;
+        width: 100% !important;
+    }
+    [class*="st-key-wish_row_"] .wish-badge {
+        margin-bottom: 0 !important;
+        white-space: nowrap !important;
+        max-width: 100% !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
+        vertical-align: middle !important;
+    }
+    [class*="st-key-wish_row_"] [data-testid="stButton"] button {
+        height: 1.5rem !important;
+        min-height: 1.5rem !important;
+        max-height: 1.5rem !important;
+        padding: 0 2px !important;
+        font-size: 0.9rem !important;
+        font-weight: 700 !important;
+        line-height: 1 !important;
+        border-radius: 4px !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+    }
     .anime-title-box {
         margin-top: 15px !important; height: 3.5rem !important;
         line-height: 1.75rem !important; font-size: 1.1rem;
@@ -2600,24 +2651,6 @@ with st.sidebar:
     st.divider()
     st.header("🔍 검색 및 필터")
 
-    nav_hist = st.session_state.nav_history
-    nav_idx = st.session_state.nav_index
-    can_back = nav_idx > 0 and nav_idx < len(nav_hist)
-    can_fwd = 0 <= nav_idx < len(nav_hist) - 1
-    nav_c1, nav_c2 = st.columns(2)
-    with nav_c1:
-        if st.button("⬅ 이전", disabled=not can_back, use_container_width=True, key="btn_nav_back"):
-            new_idx = nav_idx - 1
-            st.session_state.nav_index = new_idx
-            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
-            st.rerun()
-    with nav_c2:
-        if st.button("다음 ➡", disabled=not can_fwd, use_container_width=True, key="btn_nav_forward"):
-            new_idx = nav_idx + 1
-            st.session_state.nav_index = new_idx
-            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
-            st.rerun()
-
     # 위젯 렌더링 전에 대기 중인 검색/필터 변경 사항을 세션 상태 및 URL에 일괄 반영
     apply_pending_updates_before_widgets()
 
@@ -2783,6 +2816,24 @@ with st.sidebar:
 
     # on_click 콜백이 실행되면 Streamlit이 자동으로 rerun하므로 중복 st.rerun() 제거
     st.button("🔄 전체 필터 초기화", use_container_width=True, on_click=reset_all_filters)
+
+    nav_hist = st.session_state.nav_history
+    nav_idx = st.session_state.nav_index
+    can_back = nav_idx > 0 and nav_idx < len(nav_hist)
+    can_fwd = 0 <= nav_idx < len(nav_hist) - 1
+    nav_c1, nav_c2 = st.columns(2)
+    with nav_c1:
+        if st.button("⬅ 이전", disabled=not can_back, use_container_width=True, key="btn_nav_back"):
+            new_idx = nav_idx - 1
+            st.session_state.nav_index = new_idx
+            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
+            st.rerun()
+    with nav_c2:
+        if st.button("다음 ➡", disabled=not can_fwd, use_container_width=True, key="btn_nav_forward"):
+            new_idx = nav_idx + 1
+            st.session_state.nav_index = new_idx
+            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
+            st.rerun()
 
     if "adult_filter" not in st.session_state:
         st.session_state.adult_filter = st.query_params.get("adult", "false") == "true"
@@ -3392,8 +3443,58 @@ def render_anime_card_grid(items, key_prefix):
                 <div class="anime-poster-wrap">
                     <img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />
                 </div>
+                """,
+                    unsafe_allow_html=True,
+                )
+
+                if is_w and status == "wish" and st.session_state.logged_in:
+                    wish_ep = sanitize_count(w_data.get("count", 0), min_val=0, default=0)
+                    wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
+                    with st.container(key=f"wish_row_{key_prefix}_{a_id}_{i}_{j}"):
+                        bc1, bc2, bc3 = st.columns([3.4, 0.9, 0.9], gap="small", vertical_alignment="center")
+                        with bc1:
+                            st.markdown(
+                                f'<div class="wish-badge" style="margin-bottom:0;">✓ 보관{safe_text(wish_ep_str)}</div>',
+                                unsafe_allow_html=True,
+                            )
+                        with bc2:
+                            if st.button(
+                                "－",
+                                key=f"{key_prefix}_wish_minus_{a_id}_{i}_{j}",
+                                disabled=wish_ep <= 0,
+                                use_container_width=True,
+                                help="시청 화수 1 감소",
+                            ):
+                                save_watched_entry(
+                                    a_id,
+                                    w_data.get("rating", 0.0),
+                                    w_data.get("comment", ""),
+                                    max(0, wish_ep - 1),
+                                    "wish",
+                                )
+                        with bc3:
+                            if st.button(
+                                "＋",
+                                key=f"{key_prefix}_wish_plus_{a_id}_{i}_{j}",
+                                use_container_width=True,
+                                help="시청 화수 1 증가",
+                            ):
+                                save_watched_entry(
+                                    a_id,
+                                    w_data.get("rating", 0.0),
+                                    w_data.get("comment", ""),
+                                    wish_ep + 1,
+                                    "wish",
+                                )
+                else:
+                    st.markdown(
+                        f'<div class="anime-card-container">{badge_html}</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                st.markdown(
+                    f"""
                 <div class="anime-card-container">
-                    {badge_html}
                     <div class='anime-title-box'>{safe_text(title)}</div>
                     <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px; height: 1.1rem; line-height: 1.1rem;'>{safe_text(a_format)}</div>
                     <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>

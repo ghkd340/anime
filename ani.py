@@ -1434,6 +1434,12 @@ if "pending_title_search" not in st.session_state:
     st.session_state.pending_title_search = None
 if "pending_filter_updates" not in st.session_state:
     st.session_state.pending_filter_updates = None
+if "nav_history" not in st.session_state:
+    st.session_state.nav_history = []
+if "nav_index" not in st.session_state:
+    st.session_state.nav_index = -1
+if "pending_nav_snapshot" not in st.session_state:
+    st.session_state.pending_nav_snapshot = None
 
 
 def run_auth_shield():
@@ -1961,6 +1967,76 @@ def show_anime_modal_dialog(anime):
 
 
 def apply_pending_updates_before_widgets():
+    if st.session_state.pending_nav_snapshot is not None:
+        snap = st.session_state.pending_nav_snapshot
+        st.session_state.pending_nav_snapshot = None
+
+        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch", "adult", "sort"]:
+            if key in st.query_params:
+                del st.query_params[key]
+
+        if snap.get("va"):
+            s_type, s_val = "성우", snap["va"]
+            st.query_params["va"] = s_val
+        elif snap.get("char"):
+            s_type, s_val = "캐릭터", snap["char"]
+            st.query_params["char"] = s_val
+        elif snap.get("studio"):
+            s_type, s_val = "제작사", snap["studio"]
+            st.query_params["studio"] = s_val
+        else:
+            s_type, s_val = "제목", snap.get("q", "")
+            if s_val:
+                st.query_params["q"] = s_val
+
+        st.session_state.search_type_select = s_type
+        st.session_state.unified_search_input = s_val
+        st.session_state.prev_unified_search = (s_type, s_val)
+
+        y_val = snap.get("year", "전체")
+        st.session_state.year_filter = y_val
+        if y_val != "전체":
+            st.query_params["year"] = str(y_val)
+
+        season_val = snap.get("season", "전체")
+        st.session_state.season_filter = season_val
+        if season_val != "전체":
+            st.query_params["season"] = season_val
+
+        g_list = list(snap.get("genres", []))
+        st.session_state.genre_filter = g_list
+        if g_list:
+            st.query_params["genres"] = ",".join(g_list)
+
+        eg_list = list(snap.get("ex_genres", []))
+        st.session_state.ex_genre_filter = eg_list
+        if eg_list:
+            st.query_params["ex_genres"] = ",".join(eg_list)
+
+        w_val = snap.get("watch", "전체")
+        st.session_state.watch_filter = w_val
+        if st.session_state.logged_in and w_val != "전체":
+            st.query_params["watch"] = w_val
+
+        adult_val = bool(snap.get("adult", False))
+        st.session_state.adult_filter = adult_val
+        if adult_val:
+            st.query_params["adult"] = "true"
+
+        sort_val = snap.get("sort", "인기도순")
+        st.session_state.sort_by = sort_val
+        st.session_state.sort_selector = sort_val
+        if sort_val != "인기도순":
+            st.query_params["sort"] = sort_val
+
+        st.session_state.all_media = []
+        st.session_state.page = 1
+        st.session_state.api_page = 1
+        st.session_state.has_next = True
+        st.session_state.is_random_mode = False
+        st.session_state.random_media = None
+        return
+
     if st.session_state.pending_title_search is not None:
         picked_title = st.session_state.pending_title_search
         st.session_state.pending_title_search = None
@@ -2524,6 +2600,24 @@ with st.sidebar:
     st.divider()
     st.header("🔍 검색 및 필터")
 
+    nav_hist = st.session_state.nav_history
+    nav_idx = st.session_state.nav_index
+    can_back = nav_idx > 0 and nav_idx < len(nav_hist)
+    can_fwd = 0 <= nav_idx < len(nav_hist) - 1
+    nav_c1, nav_c2 = st.columns(2)
+    with nav_c1:
+        if st.button("⬅ 이전", disabled=not can_back, use_container_width=True, key="btn_nav_back"):
+            new_idx = nav_idx - 1
+            st.session_state.nav_index = new_idx
+            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
+            st.rerun()
+    with nav_c2:
+        if st.button("다음 ➡", disabled=not can_fwd, use_container_width=True, key="btn_nav_forward"):
+            new_idx = nav_idx + 1
+            st.session_state.nav_index = new_idx
+            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
+            st.rerun()
+
     # 위젯 렌더링 전에 대기 중인 검색/필터 변경 사항을 세션 상태 및 URL에 일괄 반영
     apply_pending_updates_before_widgets()
 
@@ -2773,6 +2867,32 @@ current_filters = {
     "rating": s_rating,
     "sort": st.session_state.sort_by,
 }
+
+_curr_nav_snapshot = {
+    "q": new_search,
+    "va": new_va_search,
+    "char": new_char_search,
+    "studio": new_studio_search,
+    "year": s_year_val,
+    "season": s_season_label,
+    "genres": list(selected_genres),
+    "ex_genres": list(excluded_genres),
+    "watch": s_watch,
+    "adult": bool(s_adult),
+    "sort": st.session_state.sort_by,
+}
+_nh = st.session_state.nav_history
+_ni = st.session_state.nav_index
+if not _nh:
+    _nh.append(_curr_nav_snapshot)
+    st.session_state.nav_index = 0
+elif 0 <= _ni < len(_nh) and _nh[_ni] != _curr_nav_snapshot:
+    _nh = _nh[: _ni + 1]
+    _nh.append(_curr_nav_snapshot)
+    if len(_nh) > 50:
+        _nh = _nh[-50:]
+    st.session_state.nav_history = _nh
+    st.session_state.nav_index = len(_nh) - 1
 
 if st.session_state.last_filters != current_filters:
     st.session_state.all_media = []
@@ -3570,98 +3690,50 @@ else:
             else:
                 st.info("모든 작품을 불러왔습니다.")
 
-# --- 모바일 입력 UX, 탭 제목, URL 변경 시 새로고침 동기화 ---
-_auth_qp_keys = {"code", "state", "scope", "authuser", "prompt", "iss", "logout"}
-_clean_qp = {
-    k: st.query_params[k]
-    for k in sorted(st.query_params.keys())
-    if k not in _auth_qp_keys and st.query_params[k]
-}
-_curr_search = f"?{urllib.parse.urlencode(_clean_qp)}" if _clean_qp else ""
-_curr_search_js = json.dumps(_curr_search)
-
-_title_parts = []
-if _clean_qp.get("q"):
-    _title_parts.append(f"{_clean_qp['q']}")
-elif _clean_qp.get("va"):
-    _title_parts.append(f"성우: {_clean_qp['va']}")
-elif _clean_qp.get("char"):
-    _title_parts.append(f"캐릭터: {_clean_qp['char']}")
-elif _clean_qp.get("studio"):
-    _title_parts.append(f"제작사: {_clean_qp['studio']}")
-if _clean_qp.get("year"):
-    _title_parts.append(f"{_clean_qp['year']}년")
-if _clean_qp.get("season"):
-    _title_parts.append(f"{_clean_qp['season']}")
-if _clean_qp.get("genres"):
-    _title_parts.append(f"{_clean_qp['genres']}")
-_page_title_label = " · ".join(_title_parts) if _title_parts else "전체 목록"
-_page_title_js = json.dumps(f"{_page_title_label} | 애니 아카이브")
-
+# --- 모바일 검색 키보드 및 드롭다운 입력 UX ---
 st.components.v1.html(
-    f"""
+    """
     <script>
-        function setupInputs() {{
+        function setupInputs() {
             const doc = window.parent.document;
             const inputs = doc.querySelectorAll('input');
             const searchPlaceholders = ["영문 또는 일문 제목", "성우 이름 (영문/일문)", "캐릭터 이름 (영문/일문)", "예: MAPPA, Kyoto Animation", "검색어 입력"];
 
-            inputs.forEach(input => {{
+            inputs.forEach(input => {
                 if (input.dataset.animeBound === "true") return;
 
-                if (searchPlaceholders.includes(input.placeholder)) {{
+                if (searchPlaceholders.includes(input.placeholder)) {
                     input.dataset.animeBound = "true";
                     input.type = "search";
                     input.setAttribute("enterkeyhint", "search");
-                    input.addEventListener("keydown", (e) => {{
+                    input.addEventListener("keydown", (e) => {
                         if (e.key === "Enter") input.blur();
-                    }});
+                    });
                     return;
-                }}
+                }
 
                 const container = input.closest('div[data-testid="stSelectbox"], div[data-testid="stMultiSelect"]');
-                if (container) {{
+                if (container) {
                     const label = container.querySelector('label');
                     const labelText = label ? label.textContent.trim() : "";
                     const targetLabels = ["검색 대상", "년도", "분기", "포함 장르", "제외 장르", "시청 여부", "시간 단위", "정렬 방식", "표시할 플랫폼 선택"];
 
-                    if (targetLabels.includes(labelText)) {{
+                    if (targetLabels.includes(labelText)) {
                         input.dataset.animeBound = "true";
                         input.setAttribute('inputmode', 'none');
                         input.setAttribute('readonly', 'true');
                         input.style.cursor = 'pointer';
-                    }}
-                }}
-            }});
-        }}
+                    }
+                }
+            });
+        }
 
-        if (!window.parent.__animeInputObserverAttached) {{
+        if (!window.parent.__animeInputObserverAttached) {
             window.parent.__animeInputObserverAttached = true;
             setupInputs();
             const observer = new MutationObserver(() => setupInputs());
-            observer.observe(window.parent.document.body, {{ childList: true, subtree: true }});
-        }}
-
-        let targetWin = window.parent;
-        try {{
-            if (window.top && window.top.location && window.top.location.href) {{
-                targetWin = window.top;
-            }}
-        }} catch (e) {{
-            targetWin = window.parent;
-        }}
-
-        try {{
-            targetWin.document.title = {_page_title_js};
-        }} catch (e) {{}}
-
-        // 브라우저 뒤로/앞으로 가기 시에만 현재 URL 그대로 리로드 (히스토리 스택을 임의로 덮어쓰지 않음)
-        if (!targetWin.__animePopListenerAttached) {{
-            targetWin.__animePopListenerAttached = true;
-            targetWin.addEventListener('popstate', () => {{
-                targetWin.location.reload();
-            }});
-        }}
+            observer.observe(window.parent.document.body, { childList: true, subtree: true });
+        }
     </script>
 """,
     height=0,

@@ -3068,9 +3068,10 @@ with st.sidebar:
                     if _k in st.query_params:
                         del st.query_params[_k]
                 st.query_params["tab"] = "upcoming"
+                st.query_params["sort"] = "방영일 임박순"
                 st.session_state.release_tab = "upcoming"
-                st.session_state.sort_by = "인기도순"
-                st.session_state.sort_selector = "인기도순"
+                st.session_state.sort_by = "방영일 임박순"
+                st.session_state.sort_selector = "방영일 임박순"
                 st.session_state.is_random_mode = False
                 st.session_state.random_media = None
                 st.session_state.all_media = []
@@ -3162,6 +3163,11 @@ with st.sidebar:
 
 # 정렬 옵션 설정
 sort_map = {"인기도순": "POPULARITY_DESC", "트렌딩순": "TRENDING_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}
+if st.session_state.release_tab == "upcoming":
+    sort_map = {"방영일 임박순": "START_DATE", **sort_map}
+elif st.session_state.sort_by == "방영일 임박순":
+    st.session_state.sort_by = "인기도순"
+    st.session_state.sort_selector = "인기도순"
 if st.session_state.logged_in and only_w:
     sort_map["내 평점순"] = "MY_SCORE_DESC"
     sort_map["시청 순서순"] = "WATCH_AT_DESC"
@@ -3452,10 +3458,19 @@ if (
             if data:
                 new_items = data["media"]
                 if curr_rel_tab == "upcoming":
+                    _curr_y = datetime.now().year
                     new_items = [
                         m for m in new_items
-                        if m.get("seasonYear") or (m.get("startDate") or {}).get("year")
+                        if ((m.get("startDate") or {}).get("year") or m.get("seasonYear") or 0) >= _curr_y
                     ]
+                    if api_sort == "START_DATE":
+                        new_items.sort(
+                            key=lambda m: (
+                                (m.get("startDate") or {}).get("year") or m.get("seasonYear") or 9999,
+                                (m.get("startDate") or {}).get("month") or 13,
+                                (m.get("startDate") or {}).get("day") or 32,
+                            )
+                        )
                 elif curr_rel_tab == "announced":
                     new_items = [
                         m for m in new_items

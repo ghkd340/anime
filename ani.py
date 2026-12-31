@@ -1583,9 +1583,9 @@ if "has_next" not in st.session_state:
 if "last_filters" not in st.session_state:
     st.session_state.last_filters = {}
 if "sort_by" not in st.session_state:
-    url_sort = st.query_params.get("sort", "인기도순")
-    valid_initial_sorts = ["인기도순", "평점순", "방영일순", "내 평점순", "시청 순서순"]
-    st.session_state.sort_by = url_sort if url_sort in valid_initial_sorts else "인기도순"
+    url_sort = st.query_params.get("sort", "트렌딩순")
+    valid_initial_sorts = ["트렌딩순", "인기도순", "평점순", "방영일순", "방영일 임박순", "내 평점순", "시청 순서순"]
+    st.session_state.sort_by = url_sort if url_sort in valid_initial_sorts else "트렌딩순"
 if "total_pages" not in st.session_state:
     st.session_state.total_pages = 1
 if "action_cnt" not in st.session_state:
@@ -2250,10 +2250,10 @@ def apply_pending_updates_before_widgets():
         if adult_val:
             st.query_params["adult"] = "true"
 
-        sort_val = snap.get("sort", "인기도순")
+        sort_val = snap.get("sort", "트렌딩순")
         st.session_state.sort_by = sort_val
         st.session_state.sort_selector = sort_val
-        if sort_val != "인기도순":
+        if sort_val != "트렌딩순":
             st.query_params["sort"] = sort_val
 
         st.session_state.all_media = []
@@ -2872,8 +2872,8 @@ with st.sidebar:
         st.session_state.genre_filter = []
         st.session_state.ex_genre_filter = []
         st.session_state.watch_filter = "전체"
-        st.session_state.sort_by = "인기도순"
-        st.session_state.sort_selector = "인기도순"
+        st.session_state.sort_by = "트렌딩순"
+        st.session_state.sort_selector = "트렌딩순"
         st.session_state.release_tab = "all"
 
         st.session_state.all_media = []
@@ -3054,36 +3054,6 @@ with st.sidebar:
     s_rating = 0.0
 
     st.divider()
-    if st.button("🔥 트렌딩 랭킹 보기", use_container_width=True):
-        _now = datetime.now()
-        _curr_year = _now.year
-        _curr_season_label = f"{((_now.month - 1) // 3) + 1}분기"
-        for _k in ["q", "va", "char", "studio", "genres", "ex_genres"]:
-            if _k in st.query_params:
-                del st.query_params[_k]
-        st.query_params["year"] = str(_curr_year)
-        st.query_params["season"] = _curr_season_label
-        st.query_params["sort"] = "트렌딩순"
-        st.session_state.sort_by = "트렌딩순"
-        st.session_state.sort_selector = "트렌딩순"
-        st.session_state.is_random_mode = False
-        st.session_state.random_media = None
-        st.session_state.all_media = []
-        st.session_state.page = 1
-        st.session_state.api_page = 1
-        st.session_state.has_next = True
-        st.session_state.release_tab = "all"
-        if "tab" in st.query_params:
-            del st.query_params["tab"]
-        queue_filter_update(
-            unified_search_input="",
-            search_type_select="제목",
-            year_filter=_curr_year,
-            season_filter=_curr_season_label,
-            genre_filter=[],
-            ex_genre_filter=[],
-        )
-
     with st.container(key="mobile_2col_release_tabs"):
         rt_c1, rt_c2 = st.columns(2)
         with rt_c1:
@@ -3176,7 +3146,7 @@ with st.sidebar:
                 st.warning("조건에 맞는 작품이 없습니다.")
 
 # 정렬 옵션 설정
-sort_map = {"인기도순": "POPULARITY_DESC", "트렌딩순": "TRENDING_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}
+sort_map = {"트렌딩순": "TRENDING_DESC", "인기도순": "POPULARITY_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}
 if st.session_state.release_tab == "upcoming":
     sort_map = {"방영일 임박순": "START_DATE", **sort_map}
 elif st.session_state.sort_by == "방영일 임박순":
@@ -3884,14 +3854,6 @@ with h_col1:
         st.title(f"🗓️ 미방영 애니 ({total_loaded}개)", anchor=False)
     elif st.session_state.release_tab == "announced":
         st.title(f"📢 제작 결정 애니 ({total_loaded}개)", anchor=False)
-    elif st.session_state.sort_by == "트렌딩순":
-        title_parts = []
-        if s_year:
-            title_parts.append(str(s_year))
-        if s_season_label != "전체":
-            title_parts.append(s_season_label)
-        prefix = " ".join(title_parts) + " " if title_parts else ""
-        st.title(f"🔥 {prefix}트렌딩 랭킹 ({total_loaded}개)", anchor=False)
     else:
         title_parts = []
         if s_year:
@@ -3915,7 +3877,7 @@ with h_col2:
         def on_sort_change():
             chosen = st.session_state.sort_selector
             st.session_state.sort_by = chosen
-            if chosen == "인기도순":
+            if chosen == "트렌딩순":
                 if "sort" in st.query_params:
                     del st.query_params["sort"]
             else:
@@ -4090,11 +4052,7 @@ else:
         render_anime_card_grid(
             anime_list,
             key_prefix="btn_open_dlg",
-            show_rank=(
-                not st.session_state.is_random_mode
-                and not new_search
-                and st.session_state.sort_by == "트렌딩순"
-            ),
+            show_rank=False,
         )
 
         # 하단 네비게이션 로직

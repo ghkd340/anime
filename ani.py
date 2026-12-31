@@ -502,6 +502,37 @@ st.markdown(
         font-weight: 600 !important;
         padding: 8px 16px !important;
     }
+
+    /* 무한 스크롤 하단 로딩 표시 및 자동 클릭 트리거 버튼 숨김 */
+    [class*="st-key-auto_load_trigger_"] {
+        height: 1px !important;
+        min-height: 1px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        overflow: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+    }
+    .auto-load-sentinel {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        padding: 18px 0 12px 0;
+        color: #9ca3af;
+        font-size: 0.92rem;
+    }
+    .auto-load-spinner {
+        width: 18px;
+        height: 18px;
+        border: 2.5px solid rgba(156, 163, 175, 0.3);
+        border-top-color: #e50914;
+        border-radius: 50%;
+        animation: autoLoadSpin 0.8s linear infinite;
+    }
+    @keyframes autoLoadSpin {
+        to { transform: rotate(360deg); }
+    }
 </style>
 """,
     unsafe_allow_html=True,
@@ -3535,6 +3566,15 @@ with st.sidebar:
         st.session_state.has_next = True
         st.session_state.is_random_mode = False
         st.session_state.random_media = None
+        st.session_state.is_taste_mode = False
+        st.session_state.taste_media = []
+        st.session_state.taste_profile = None
+        st.session_state.taste_seen_ids = set()
+        st.session_state.upcoming_cursor = _get_initial_upcoming_cursor()
+        st.session_state.upcoming_seasons_done = 0
+        st.session_state.upcoming_empty_streak = 0
+        st.session_state.pending_scroll_top = True
+        st.session_state.scroll_top_nonce += 1
 
     search_q = st.query_params.get("q", "")
     search_va = st.query_params.get("va", "")
@@ -4643,8 +4683,13 @@ if st.session_state.is_taste_mode:
     else:
         render_anime_card_grid(st.session_state.taste_media, key_prefix="btn_taste_open_dlg")
 
-    st.divider()
-    if st.button("🔄 다른 추천 보기", use_container_width=True, key="btn_taste_more"):
+    st.markdown(
+        '<div class="auto-load-sentinel"><div class="auto-load-spinner"></div><span>추천 작품 더 불러오는 중...</span></div>',
+        unsafe_allow_html=True,
+    )
+    with st.container(key="auto_load_trigger_taste"):
+        _taste_more_clicked = st.button("🔄 다른 추천 보기", use_container_width=True, key="btn_taste_more")
+    if _taste_more_clicked:
         with st.spinner("다른 추천 작품 불러오는 중..."):
             existing_ids = {int(m["id"]) for m in (st.session_state.taste_media or []) if m.get("id")}
             skip_all = set(st.session_state.taste_seen_ids or set()) | existing_ids
@@ -4830,7 +4875,13 @@ else:
         # 하단 네비게이션 로직
         st.divider()
         if st.session_state.is_random_mode:
-            if st.button("🎲 랜덤 작품 더 보기", use_container_width=True):
+            st.markdown(
+                '<div class="auto-load-sentinel"><div class="auto-load-spinner"></div><span>랜덤 작품 더 불러오는 중...</span></div>',
+                unsafe_allow_html=True,
+            )
+            with st.container(key="auto_load_trigger_random"):
+                _rand_more_clicked = st.button("🎲 랜덤 작품 더 보기", use_container_width=True, key="btn_rand_more")
+            if _rand_more_clicked:
                 with st.spinner("새로운 랜덤 작품 찾는 중..."):
                     target_ids = None
                     exclude_ids = None
@@ -4875,7 +4926,13 @@ else:
                         st.warning("추가할 수 있는 작품이 없습니다.")
         else:
             if st.session_state.has_next:
-                if st.button("작품 더 보기", use_container_width=True):
+                st.markdown(
+                    '<div class="auto-load-sentinel"><div class="auto-load-spinner"></div><span>작품 더 불러오는 중...</span></div>',
+                    unsafe_allow_html=True,
+                )
+                with st.container(key="auto_load_trigger_main"):
+                    _main_more_clicked = st.button("작품 더 보기", use_container_width=True, key="btn_main_more")
+                if _main_more_clicked:
                     st.session_state.page += 1
                     st.rerun()
             else:

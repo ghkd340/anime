@@ -1746,6 +1746,7 @@ def fetch_anime(
     per_page=24,
     show_error=True,
     status=None,
+    start_date_greater=None,
 ):
     if page * per_page > 4800:
         return None
@@ -1775,14 +1776,16 @@ def fetch_anime(
         base_vars["ex_ids"] = exclude_ids
     if status is not None:
         base_vars["status"] = status
+    if start_date_greater is not None:
+        base_vars["sdg"] = int(start_date_greater)
 
     # include_adult=True일 때는 isAdult 인자를 생략해 단일 페이지네이션으로 일반+성인물을 정확히 조회
     adult_clause = "" if include_adult else ", isAdult: false"
     query = f"""
-    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int], $status: MediaStatus) {{
+    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int], $status: MediaStatus, $sdg: FuzzyDateInt) {{
       Page(page: $p, perPage: {per_page}) {{
         pageInfo {{ lastPage hasNextPage }}
-        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg, status: $status{adult_clause}) {{
+        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg, status: $status, startDate_greater: $sdg{adult_clause}) {{
           {media_fields}
         }}
       }}
@@ -3432,6 +3435,11 @@ if (
             attempts += 1
             curr_rel_tab = st.session_state.release_tab
             api_status = "NOT_YET_RELEASED" if curr_rel_tab in ("upcoming", "announced") else None
+            api_sdg = (
+                int((datetime.now() - timedelta(days=1)).strftime("%Y%m%d"))
+                if curr_rel_tab == "upcoming"
+                else None
+            )
             fetch_size = 50 if (only_w or only_not_w or api_status is not None) else 24
             use_local_target_filter = (
                 (only_w and has_active_filters)
@@ -3453,24 +3461,20 @@ if (
                 include_adult=s_adult,
                 per_page=fetch_size,
                 status=api_status,
+                start_date_greater=api_sdg,
             )
 
             if data:
                 new_items = data["media"]
-                if curr_rel_tab == "upcoming":
-                    _curr_y = datetime.now().year
-                    new_items = [
-                        m for m in new_items
-                        if ((m.get("startDate") or {}).get("year") or m.get("seasonYear") or 0) >= _curr_y
-                    ]
-                    if api_sort == "START_DATE":
-                        new_items.sort(
-                            key=lambda m: (
-                                (m.get("startDate") or {}).get("year") or m.get("seasonYear") or 9999,
-                                (m.get("startDate") or {}).get("month") or 13,
-                                (m.get("startDate") or {}).get("day") or 32,
-                            )
-                        )
+                if curr_rel_tab == "upcoming" and api_sort == "START_DATE":
+                    new_items = sorted(
+                        new_items,
+                        key=lambda m: (
+                            (m.get("startDate") or {}).get("year") or m.get("seasonYear") or 9999,
+                            (m.get("startDate") or {}).get("month") or 13,
+                            (m.get("startDate") or {}).get("day") or 32,
+                        ),
+                    )
                 elif curr_rel_tab == "announced":
                     new_items = [
                         m for m in new_items

@@ -1589,6 +1589,12 @@ if "random_media" not in st.session_state:
     st.session_state.random_media = None
 if "is_random_mode" not in st.session_state:
     st.session_state.is_random_mode = False
+if "is_taste_mode" not in st.session_state:
+    st.session_state.is_taste_mode = False
+if "taste_profile" not in st.session_state:
+    st.session_state.taste_profile = None
+if "taste_media" not in st.session_state:
+    st.session_state.taste_media = []
 _ANILIST_SEASONS = ["WINTER", "SPRING", "SUMMER", "FALL"]
 
 
@@ -1926,6 +1932,154 @@ def fetch_random_anime(
                 return result
 
     return None
+
+
+def compute_taste_profile(watched_map, meta_map):
+    rated_items = []
+    for aid, info in (watched_map or {}).items():
+        if info.get("status", "watched") != "watched":
+            continue
+        rating = clamp_rating(info.get("rating", 0.0))
+        if rating <= 0:
+            continue
+        meta = meta_map.get(aid)
+        if not meta:
+            continue
+        count = sanitize_count(info.get("count", 1), min_val=1, default=1)
+        rated_items.append((aid, rating, count, meta))
+
+    if not rated_items:
+        return None
+
+    mean_rating = sum(x[1] for x in rated_items) / len(rated_items)
+    genre_weights = {}
+    studio_weights = {}
+
+    for _aid, rating, count, meta in rated_items:
+        weight = (rating - mean_rating) + 0.3 * min(count - 1, 3)
+        for g in meta.get("genres") or []:
+            genre_weights[g] = genre_weights.get(g, 0.0) + weight
+        for st_node in (meta.get("studios") or {}).get("nodes") or []:
+            st_name = st_node.get("name")
+            if st_name:
+                studio_weights[st_name] = studio_weights.get(st_name, 0.0) + weight
+
+    # 시드 작품 선정: 평점 + 정주행 보너스 상위 6개
+    rated_items.sort(key=lambda x: (x[1] + 0.25 * min(x[2] - 1, 3), x[2]), reverse=True)
+    seeds = rated_items[:6]
+
+    top_genres = [
+        g for g, w in sorted(genre_weights.items(), key=lambda kv: kv[1], reverse=True) if w > 0
+    ][:5]
+    top_studios = [
+        s for s, w in sorted(studio_weights.items(), key=lambda kv: kv[1], reverse=True) if w > 0
+    ][:5]
+
+    return {
+        "mean_rating": round(mean_rating, 2),
+        "genre_weights": genre_weights,
+        "studio_weights": studio_weights,
+        "top_genres": top_genres,
+        "top_studios": top_studios,
+        "seeds": seeds,
+    }
+
+
+def fetch_taste_recommendations(watched_map, include_adult=False, max_results=24):
+    if not watched_map:
+        return None, []
+    watched_ids = [
+        aid for aid, info in watched_map.items() if info.get("status", "watched") == "watched"
+    ]
+    if len(watched_ids) < 3:
+        return None, []
+
+    meta_map = get_watched_metadata(watched_ids)
+    profile = compute_taste_profile(watched_map, meta_map)
+    if not profile or not profile["seeds"]:
+        return None, []
+
+    exclude_set = set(watched_map.keys())
+    candidates = {}
+    collab_scores = {}
+
+    # 1) 협업 기반: 내 최애 시드 작품의 AniList 추천작을 단일 GraphQL alias 쿼리로 일괄 조회
+    media_fields = """
+    id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format genres isAdult
+    studios(isMain: true) { nodes { id name } }
+    """
+    alias_parts = []
+    for idx, (seed_id, _r, _c, _m) in enumerate(profile["seeds"]):
+        alias_parts.append(
+            f"""
+            m{idx}: Media(id: {int(seed_id)}, type: ANIME) {{
+              recommendations(sort: RATING_DESC, perPage: 10) {{
+                nodes {{
+                  rating
+                  mediaRecommendation {{
+                    {media_fields}
+                  }}
+                }}
+              }}
+            }}
+            """
+        )
+    rec_query = "query {" + "\n".join(alias_parts) + "}"
+    rec_data, _err = safe_anilist_request(rec_query, {})
+    if rec_data:
+        for idx, (_seed_id, seed_rating, _seed_cnt, _seed_meta) in enumerate(profile["seeds"]):
+            block = rec_data.get(f"m{idx}") or {}
+            nodes = (block.get("recommendations") or {}).get("nodes") or []
+            for node in nodes:
+                m = (node or {}).get("mediaRecommendation")
+                if not m or not m.get("id"):
+                    continue
+                cid = int(m["id"])
+                if cid in exclude_set:
+                    continue
+                if not include_adult and m.get("isAdult"):
+                    continue
+                if m.get("format") == "MUSIC":
+                    continue
+                rec_rating = float(node.get("rating") or 0)
+                bonus = (seed_rating * 0.5) + min(max(rec_rating, 0.0), 100.0) * 0.03
+                collab_scores[cid] = collab_scores.get(cid, 0.0) + bonus
+                if cid not in candidates:
+                    candidates[cid] = m
+
+    # 2) 콘텐츠 기반 보강: 선호 상위 장르 고평점 작품
+    if len(candidates) < max_results and profile["top_genres"]:
+        g_data = fetch_anime(
+            1,
+            "SCORE_DESC",
+            genres=profile["top_genres"][:2],
+            include_adult=include_adult,
+            per_page=50,
+            show_error=False,
+        )
+        for m in (g_data or {}).get("media") or []:
+            cid = int(m["id"])
+            if cid not in exclude_set and cid not in candidates:
+                candidates[cid] = m
+
+    # 3) 종합 점수 계산 (협업 추천 + 장르 가중치 + 제작사 가중치 + 커뮤니티 평점)
+    gw = profile["genre_weights"]
+    sw = profile["studio_weights"]
+    max_gw = max((abs(v) for v in gw.values()), default=1.0) or 1.0
+    max_sw = max((abs(v) for v in sw.values()), default=1.0) or 1.0
+
+    scored = []
+    for cid, m in candidates.items():
+        g_score = sum(gw.get(g, 0.0) / max_gw for g in (m.get("genres") or []))
+        st_names = [s.get("name") for s in ((m.get("studios") or {}).get("nodes") or []) if s.get("name")]
+        s_score = sum(1.5 * (sw.get(sn, 0.0) / max_sw) for sn in st_names)
+        avg_s = float(m.get("averageScore") or 70)
+        q_score = (avg_s - 70.0) * 0.05
+        total_score = collab_scores.get(cid, 0.0) + g_score + s_score + q_score
+        scored.append((total_score, m))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return profile, [m for _sc, m in scored[:max_results]]
 
 
 def save_watched_entry(a_id, u_score, u_comment, u_count, status, watch_history=None):
@@ -2374,6 +2528,7 @@ def apply_pending_updates_before_widgets():
         st.session_state.api_page = 1
         st.session_state.has_next = True
         st.session_state.is_random_mode = False
+        st.session_state.is_taste_mode = False
         st.session_state.random_media = None
         st.session_state.release_tab = "all" 
         return
@@ -2850,38 +3005,6 @@ with st.sidebar:
             else:
                 st.caption("시청 완료 데이터가 없습니다.")
 
-        with st.expander("📅 시청 다이어리"):
-            diary_entries = []
-            for aid, info in current_watched.items():
-                if info.get("status", "watched") != "watched":
-                    continue
-                hist = get_watch_history_list(info)
-                total_r = len(hist)
-                for r_idx, dt_val in enumerate(hist, start=1):
-                    diary_entries.append(
-                        (dt_val, aid, r_idx, total_r, clamp_rating(info.get("rating", 0.0)))
-                    )
-            if diary_entries:
-                diary_entries.sort(key=lambda x: x[0], reverse=True)
-                d_meta_map = get_watched_metadata(list({x[1] for x in diary_entries}))
-                grouped = {}
-                for dt_val, aid, r_idx, total_r, r_score in diary_entries:
-                    ym_key = dt_val.strftime("%Y년 %m월")
-                    grouped.setdefault(ym_key, []).append((dt_val, aid, r_idx, total_r, r_score))
-                for ym_key in list(grouped.keys())[:12]:
-                    rows = grouped[ym_key]
-                    st.markdown(f"**{ym_key}** ({len(rows)}건)")
-                    for dt_val, aid, r_idx, total_r, r_score in rows[:30]:
-                        m = d_meta_map.get(aid, {})
-                        t_info = m.get("title") or {}
-                        title_str = t_info.get("native") or t_info.get("romaji") or f"ID {aid}"
-                        round_str = f" · {r_idx}회차" if total_r > 1 else ""
-                        st.caption(
-                            f"{dt_val.strftime('%m/%d')} · {title_str}{round_str} · ★{r_score:.1f}"
-                        )
-            else:
-                st.caption("아직 시청 다이어리 기록이 없습니다.")
-
         with st.expander("💾 데이터 내보내기/가져오기"):
             if watched_count > 0:
                 if st.button("📦 내보낼 데이터 준비하기", use_container_width=True):
@@ -3254,6 +3377,7 @@ with st.sidebar:
                 st.session_state.sort_by = "인기도순"
                 st.session_state.sort_selector = "인기도순"
                 st.session_state.is_random_mode = False
+                st.session_state.is_taste_mode = False
                 st.session_state.random_media = None
                 st.session_state.all_media = []
                 st.session_state.page = 1
@@ -3277,6 +3401,7 @@ with st.sidebar:
                 st.session_state.sort_by = "인기도순"
                 st.session_state.sort_selector = "인기도순"
                 st.session_state.is_random_mode = False
+                st.session_state.is_taste_mode = False
                 st.session_state.random_media = None
                 st.session_state.all_media = []
                 st.session_state.page = 1
@@ -3291,7 +3416,34 @@ with st.sidebar:
                     ex_genre_filter=[],
                 )
 
-    if st.button("🎲 랜덤 추천 받기", use_container_width=True, type="primary"):
+    with st.container(key="mobile_2col_rec_btns"):
+        rec_c1, rec_c2 = st.columns(2)
+        with rec_c1:
+            clicked_taste = st.button("✨ 취향 추천", use_container_width=True, type="primary", key="btn_taste_rec")
+        with rec_c2:
+            clicked_random = st.button("🎲 랜덤 추천", use_container_width=True, key="btn_random_rec")
+
+    if clicked_taste:
+        if not st.session_state.logged_in:
+            st.warning("취향 추천은 로그인 후 이용할 수 있습니다.")
+        else:
+            with st.spinner("내 취향 분석 및 작품 추천 중..."):
+                t_profile, t_items = fetch_taste_recommendations(
+                    st.session_state.watched_list or {},
+                    include_adult=s_adult,
+                    max_results=24,
+                )
+            if t_profile and t_items:
+                st.session_state.taste_profile = t_profile
+                st.session_state.taste_media = t_items
+                st.session_state.is_taste_mode = True
+                st.session_state.is_random_mode = False
+                st.session_state.release_tab = "all"
+                st.rerun()
+            else:
+                st.warning("추천에 필요한 시청 기록(평점 등록 3작품 이상)이 부족하거나 결과가 없습니다.")
+
+    if clicked_random:
         with st.spinner("랜덤 작품 찾는 중..."):
             target_ids = None
             exclude_ids = None
@@ -3324,6 +3476,7 @@ with st.sidebar:
 
             if random_data:
                 st.session_state.all_media = random_data["media"]
+                st.session_state.is_taste_mode = False
                 st.session_state.is_random_mode = True
                 st.session_state.random_media = None
                 st.rerun()
@@ -3396,6 +3549,7 @@ if st.session_state.last_filters != current_filters:
     st.session_state.last_filters = current_filters
     st.session_state.has_next = True
     st.session_state.is_random_mode = False
+    st.session_state.is_taste_mode = False
     st.session_state.random_media = None
 
 # 데이터 로드 (일반 애니 목록 조회 시)
@@ -4000,7 +4154,9 @@ else:
 
 h_col1, h_col2 = st.columns([4, 1])
 with h_col1:
-    if st.session_state.is_random_mode:
+    if st.session_state.is_taste_mode:
+        st.title(f"✨ 내 취향 맞춤 추천 ({len(st.session_state.taste_media)}개)", anchor=False)
+    elif st.session_state.is_random_mode:
         st.title(f"🎲 랜덤 추천 결과 ({total_loaded}개)", anchor=False)
     elif new_va_search:
         st.title(
@@ -4031,7 +4187,7 @@ with h_col1:
 
 with h_col2:
     st.write("<div style='height: 20px;'></div>", unsafe_allow_html=True)
-    if not st.session_state.is_random_mode:
+    if not st.session_state.is_random_mode and not st.session_state.is_taste_mode:
         available_sorts = list(sort_map.keys())
         current_sort = st.session_state.sort_by
         if current_sort not in available_sorts:
@@ -4061,8 +4217,35 @@ with h_col2:
 
 st.divider()
 
+# --- 내 취향 맞춤 추천 렌더링 ---
+if st.session_state.is_taste_mode:
+    t_prof = st.session_state.taste_profile or {}
+    t_genres = t_prof.get("top_genres") or []
+    t_studios = t_prof.get("top_studios") or []
+    t_seeds = t_prof.get("seeds") or []
+    parts = []
+    if t_genres:
+        parts.append(f"**선호 장르**: {', '.join(t_genres[:3])}")
+    if t_studios:
+        parts.append(f"**선호 제작사**: {', '.join(t_studios[:3])}")
+    if t_seeds:
+        seed_names = [
+            ((m.get("title") or {}).get("native") or (m.get("title") or {}).get("romaji") or "")
+            for _id, _r, _c, m in t_seeds[:3]
+        ]
+        seed_names = [n for n in seed_names if n]
+        if seed_names:
+            parts.append(f"**기준 작품**: {', '.join(seed_names)}")
+    if parts:
+        st.caption(" · ".join(parts))
+
+    if not st.session_state.taste_media:
+        st.info("추천할 작품이 없습니다.")
+    else:
+        render_anime_card_grid(st.session_state.taste_media, key_prefix="btn_taste_open_dlg")
+
 # --- 성우 검색 결과 렌더링 ---
-if new_va_search:
+elif new_va_search:
     if not filtered_va_groups:
         st.info("조건에 맞는 성우의 출연 정보가 없습니다.")
     else:

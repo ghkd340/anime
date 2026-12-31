@@ -149,6 +149,18 @@ st.markdown(
         [class*="st-key-anime_grid_row_"] [class*="st-key-wish_row_"] [data-testid="stColumn"]:first-child {
             flex: 3.4 1 0% !important;
         }
+        /* 모바일에서도 2열로 유지할 버튼 그룹 (모달 하단 2버튼, 동기화/로그아웃, 이전/다음) */
+        [class*="st-key-mobile_2col_"] > [data-testid="stVerticalBlock"] > [data-testid="stHorizontalBlock"],
+        [class*="st-key-mobile_2col_"] [data-testid="stHorizontalBlock"] {
+            display: grid !important;
+            grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+            gap: 8px !important;
+        }
+        [class*="st-key-mobile_2col_"] [data-testid="stColumn"] {
+            width: 100% !important;
+            min-width: 0 !important;
+            flex: none !important;
+        }
     }
     [class*="st-key-wish_row_"] {
         max-width: 320px !important;
@@ -1925,18 +1937,19 @@ def show_anime_modal_dialog(anime):
                     final_watch_count = max(1, int(u_count))
                     save_watched_entry(a_id, u_score, u_comment, final_watch_count, "watched")
 
-                bu1, bu2 = st.columns(2)
-                with bu1:
-                    if status == "wish":
-                        if st.button("하차로 변경", key=f"dlg_btn_wish_to_drop_{a_id}_{ac}", use_container_width=True):
-                            save_watched_entry(a_id, 0.0, u_comment, u_count, "dropped")
-                    else:
-                        if st.button("보관으로 변경", key=f"dlg_btn_drop_to_wish_{a_id}_{ac}", use_container_width=True):
-                            save_watched_entry(a_id, 0.0, u_comment, u_count, "wish")
+                with st.container(key=f"mobile_2col_dlg_upd_{a_id}_{ac}"):
+                    bu1, bu2 = st.columns(2)
+                    with bu1:
+                        if status == "wish":
+                            if st.button("하차로 변경", key=f"dlg_btn_wish_to_drop_{a_id}_{ac}", use_container_width=True):
+                                save_watched_entry(a_id, 0.0, u_comment, u_count, "dropped")
+                        else:
+                            if st.button("보관으로 변경", key=f"dlg_btn_drop_to_wish_{a_id}_{ac}", use_container_width=True):
+                                save_watched_entry(a_id, 0.0, u_comment, u_count, "wish")
 
-                with bu2:
-                    if st.button("기록 업데이트", key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
-                        save_watched_entry(a_id, w_data.get("rating", 0.0), u_comment, u_count, status)
+                    with bu2:
+                        if st.button("기록 업데이트", key=f"dlg_btn_comm_update_{a_id}_{ac}", use_container_width=True):
+                            save_watched_entry(a_id, w_data.get("rating", 0.0), u_comment, u_count, status)
 
                 st.divider()
                 del_label = "보관 취소" if status == "wish" else "하차 취소"
@@ -1970,13 +1983,14 @@ def show_anime_modal_dialog(anime):
                 if st.button("시청 완료 저장", key=f"dlg_btn_save_{a_id}_{ac}", use_container_width=True, type="primary"):
                     save_watched_entry(a_id, u_score, u_comment, u_count, "watched")
 
-                bw1, bw2 = st.columns(2)
-                with bw1:
-                    if st.button("보관(볼 작품)", key=f"dlg_btn_wish_{a_id}_{ac}", use_container_width=True):
-                        save_watched_entry(a_id, 0.0, u_comment, u_count, "wish")
-                with bw2:
-                    if st.button("하차", key=f"dlg_btn_drop_{a_id}_{ac}", use_container_width=True):
-                        save_watched_entry(a_id, 0.0, u_comment, u_count, "dropped")
+                with st.container(key=f"mobile_2col_dlg_new_{a_id}_{ac}"):
+                    bw1, bw2 = st.columns(2)
+                    with bw1:
+                        if st.button("보관(볼 작품)", key=f"dlg_btn_wish_{a_id}_{ac}", use_container_width=True):
+                            save_watched_entry(a_id, 0.0, u_comment, u_count, "wish")
+                    with bw2:
+                        if st.button("하차", key=f"dlg_btn_drop_{a_id}_{ac}", use_container_width=True):
+                            save_watched_entry(a_id, 0.0, u_comment, u_count, "dropped")
 
     with tab_overview:
         st.markdown(f"#### {safe_text(title)}")
@@ -2697,36 +2711,37 @@ with st.sidebar:
                 except Exception as e:
                     st.error(f"파일 처리 오류: {e}")
 
-        sc1, sc2 = st.columns(2)
-        with sc1:
-            if st.button("🔄 동기화", use_container_width=True, help="서버에서 시청 기록을 다시 불러옵니다."):
-                with st.spinner("불러오는 중..."):
+        with st.container(key="mobile_2col_sync_logout"):
+            sc1, sc2 = st.columns(2)
+            with sc1:
+                if st.button("🔄 동기화", use_container_width=True, help="서버에서 시청 기록을 다시 불러옵니다."):
+                    with st.spinner("불러오는 중..."):
+                        try:
+                            load_user_data_from_db.clear()
+                            user_email = st.session_state.user_info.get("email")
+                            sync_user_data_to_session(user_email)
+                            st.toast("✅ 동기화 완료!")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"동기화 오류: {str(e)}")
+            with sc2:
+                if st.button("로그아웃", use_container_width=True):
+                    st.query_params["logout"] = "true"
+                    cookie_name = "anime_user_session"
                     try:
-                        load_user_data_from_db.clear()
-                        user_email = st.session_state.user_info.get("email")
-                        sync_user_data_to_session(user_email)
-                        st.toast("✅ 동기화 완료!")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"동기화 오류: {str(e)}")
-        with sc2:
-            if st.button("로그아웃", use_container_width=True):
-                st.query_params["logout"] = "true"
-                cookie_name = "anime_user_session"
-                try:
-                    cookie_manager.delete(cookie_name)
-                except Exception:
-                    pass
+                        cookie_manager.delete(cookie_name)
+                    except Exception:
+                        pass
 
-                st.session_state.logged_in = False
-                st.session_state.user_info = None
-                st.session_state.watched_list = {}
-                st.session_state.logout_clicked = True
-                st.session_state.pop("google_auth_url", None)
-                st.session_state.pop("code_verifier", None)
+                    st.session_state.logged_in = False
+                    st.session_state.user_info = None
+                    st.session_state.watched_list = {}
+                    st.session_state.logout_clicked = True
+                    st.session_state.pop("google_auth_url", None)
+                    st.session_state.pop("code_verifier", None)
 
-                st.success("로그아웃 되었습니다.")
-                st.rerun()
+                    st.success("로그아웃 되었습니다.")
+                    st.rerun()
 
     st.divider()
     st.header("🔍 검색 및 필터")
@@ -2901,19 +2916,20 @@ with st.sidebar:
     nav_idx = st.session_state.nav_index
     can_back = nav_idx > 0 and nav_idx < len(nav_hist)
     can_fwd = 0 <= nav_idx < len(nav_hist) - 1
-    nav_c1, nav_c2 = st.columns(2)
-    with nav_c1:
-        if st.button("⬅ 이전", disabled=not can_back, use_container_width=True, key="btn_nav_back"):
-            new_idx = nav_idx - 1
-            st.session_state.nav_index = new_idx
-            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
-            st.rerun()
-    with nav_c2:
-        if st.button("다음 ➡", disabled=not can_fwd, use_container_width=True, key="btn_nav_forward"):
-            new_idx = nav_idx + 1
-            st.session_state.nav_index = new_idx
-            st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
-            st.rerun()
+    with st.container(key="mobile_2col_nav_history"):
+        nav_c1, nav_c2 = st.columns(2)
+        with nav_c1:
+            if st.button("⬅ 이전", disabled=not can_back, use_container_width=True, key="btn_nav_back"):
+                new_idx = nav_idx - 1
+                st.session_state.nav_index = new_idx
+                st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
+                st.rerun()
+        with nav_c2:
+            if st.button("다음 ➡", disabled=not can_fwd, use_container_width=True, key="btn_nav_forward"):
+                new_idx = nav_idx + 1
+                st.session_state.nav_index = new_idx
+                st.session_state.pending_nav_snapshot = dict(nav_hist[new_idx])
+                st.rerun()
 
     if "adult_filter" not in st.session_state:
         st.session_state.adult_filter = st.query_params.get("adult", "false") == "true"

@@ -1959,7 +1959,11 @@ def compute_taste_profile(watched_map, meta_map):
         weight = (rating - mean_rating) + 0.3 * min(count - 1, 3)
         for g in meta.get("genres") or []:
             genre_weights[g] = genre_weights.get(g, 0.0) + weight
-        for st_node in (meta.get("studios") or {}).get("nodes") or []:
+        raw_studios = meta.get("studios") or []
+        studio_nodes = raw_studios.get("nodes") or [] if isinstance(raw_studios, dict) else raw_studios
+        for st_node in studio_nodes:
+            if not isinstance(st_node, dict):
+                continue
             st_name = st_node.get("name")
             if st_name:
                 studio_weights[st_name] = studio_weights.get(st_name, 0.0) + weight
@@ -3421,7 +3425,7 @@ with st.sidebar:
         with rec_c1:
             clicked_taste = st.button("✨ 취향 추천", use_container_width=True, type="primary", key="btn_taste_rec")
         with rec_c2:
-            clicked_random = st.button("🎲 랜덤 추천", use_container_width=True, key="btn_random_rec")
+            clicked_random = st.button("🎲 랜덤 추천", use_container_width=True, type="primary", key="btn_random_rec")
 
     if clicked_taste:
         if not st.session_state.logged_in:

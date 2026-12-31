@@ -162,14 +162,37 @@ st.markdown(
             flex: none !important;
         }
     }
-    [class*="st-key-wish_row_"] {
+    [class*="st-key-wish_row_"],
+    [class*="st-key-badge_row_"] {
         max-width: 320px !important;
-        margin: 0 auto 6px auto !important;
-        height: 1.6rem !important;
-        min-height: 1.6rem !important;
-        max-height: 1.6rem !important;
+        width: 100% !important;
+        margin: 0 auto !important;
+        padding: 0 !important;
+        height: 1.75rem !important;
+        min-height: 1.75rem !important;
+        max-height: 1.75rem !important;
+        overflow: hidden !important;
         display: flex !important;
         align-items: center !important;
+        box-sizing: border-box !important;
+    }
+    [class*="st-key-badge_row_"] .badge-slot {
+        height: 1.75rem !important;
+        min-height: 1.75rem !important;
+        max-height: 1.75rem !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    [class*="st-key-badge_row_"] [data-testid="stVerticalBlock"],
+    [class*="st-key-badge_row_"] [data-testid="stElementContainer"],
+    [class*="st-key-badge_row_"] .element-container,
+    [class*="st-key-badge_row_"] [data-testid="stMarkdownContainer"] {
+        margin: 0 !important;
+        padding: 0 !important;
+        gap: 0 !important;
+        line-height: 1.5rem !important;
     }
     [class*="st-key-wish_row_"] [data-testid="stHorizontalBlock"] {
         gap: 4px !important;
@@ -186,11 +209,13 @@ st.markdown(
     }
     [class*="st-key-wish_row_"] [data-testid="stVerticalBlock"],
     [class*="st-key-wish_row_"] [data-testid="stElementContainer"],
-    [class*="st-key-wish_row_"] .element-container {
+    [class*="st-key-wish_row_"] .element-container,
+    [class*="st-key-wish_row_"] [data-testid="stMarkdownContainer"] {
         margin: 0 !important;
         padding: 0 !important;
         gap: 0 !important;
         width: 100% !important;
+        line-height: 1.5rem !important;
     }
     [class*="st-key-wish_row_"] .wish-badge {
         margin-bottom: 0 !important;
@@ -3610,10 +3635,8 @@ def render_anime_card_grid(items, key_prefix, show_rank=False):
                                         "wish",
                                     )
                     else:
-                        st.markdown(
-                            f'<div class="anime-card-container">{badge_html}</div>',
-                            unsafe_allow_html=True,
-                        )
+                        with st.container(key=f"badge_row_{key_prefix}_{a_id}_{i}_{j}"):
+                            st.markdown(badge_html, unsafe_allow_html=True)
 
                     st.markdown(
                         f"""

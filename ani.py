@@ -95,6 +95,61 @@ st.markdown(
         display: flex;
         align-items: center;
     }
+    @media (max-width: 640px) {
+        [class*="st-key-anime_grid_row_"] > [data-testid="stVerticalBlock"] > [data-testid="stHorizontalBlock"],
+        [class*="st-key-anime_grid_row_"] [data-testid="stHorizontalBlock"] {
+            display: grid !important;
+            grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+            gap: 10px !important;
+        }
+        [class*="st-key-anime_grid_row_"] [data-testid="stColumn"] {
+            width: 100% !important;
+            min-width: 0 !important;
+            flex: none !important;
+        }
+        [class*="st-key-anime_grid_row_"] .anime-poster-wrap {
+            height: 240px !important;
+            border-radius: 8px !important;
+            margin-bottom: 6px !important;
+        }
+        [class*="st-key-anime_grid_row_"] .anime-title-box {
+            margin-top: 8px !important;
+            height: 2.8rem !important;
+            line-height: 1.4rem !important;
+            font-size: 0.92rem !important;
+        }
+        [class*="st-key-anime_grid_row_"] .anime-info-box {
+            font-size: 0.78rem !important;
+        }
+        [class*="st-key-anime_grid_row_"] .score-box {
+            font-size: 0.85rem !important;
+            margin-bottom: 6px !important;
+        }
+        [class*="st-key-anime_grid_row_"] .user-comment-box,
+        [class*="st-key-anime_grid_row_"] .empty-comment-box {
+            height: 52px !important;
+            font-size: 0.78rem !important;
+            padding: 5px !important;
+        }
+        [class*="st-key-anime_grid_row_"] .wish-badge,
+        [class*="st-key-anime_grid_row_"] .watched-badge,
+        [class*="st-key-anime_grid_row_"] .dropped-badge {
+            font-size: 0.72rem !important;
+            padding: 0 5px !important;
+        }
+        /* 보관 배지 + -/+ 버튼 줄은 기존 가로 flex 배치 유지 */
+        [class*="st-key-anime_grid_row_"] [class*="st-key-wish_row_"] [data-testid="stHorizontalBlock"] {
+            display: flex !important;
+            gap: 2px !important;
+        }
+        [class*="st-key-anime_grid_row_"] [class*="st-key-wish_row_"] [data-testid="stColumn"] {
+            width: auto !important;
+            flex: 1 1 0% !important;
+        }
+        [class*="st-key-anime_grid_row_"] [class*="st-key-wish_row_"] [data-testid="stColumn"]:first-child {
+            flex: 3.4 1 0% !important;
+        }
+    }
     [class*="st-key-wish_row_"] {
         max-width: 320px !important;
         margin: 0 auto 6px auto !important;
@@ -3432,135 +3487,136 @@ def render_anime_card_grid(items, key_prefix, show_rank=False):
     current_watched = st.session_state.watched_list or {}
 
     for i in range(0, len(items), 4):
-        cols = st.columns(4)
-        chunk = items[i : i + 4]
-        for j, anime in enumerate(chunk):
-            a_id = anime["id"]
-            with cols[j]:
-                is_w = a_id in current_watched
-                w_data = current_watched.get(a_id, {}) if is_w else {}
-                status = w_data.get("status", "watched")
+        with st.container(key=f"anime_grid_row_{key_prefix}_{i}"):
+            cols = st.columns(4)
+            chunk = items[i : i + 4]
+            for j, anime in enumerate(chunk):
+                a_id = anime["id"]
+                with cols[j]:
+                    is_w = a_id in current_watched
+                    w_data = current_watched.get(a_id, {}) if is_w else {}
+                    status = w_data.get("status", "watched")
 
-                if is_w:
-                    if status == "wish":
-                        wish_ep = w_data.get("count", 0)
-                        wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                        badge_inner = f'<div class="wish-badge" style="margin-bottom:0;">✓ 보관{safe_text(wish_ep_str)}</div>'
-                    elif status == "dropped":
-                        drop_ep = w_data.get("count", 0)
-                        ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
-                        badge_inner = f'<div class="dropped-badge" style="margin-bottom:0;">✖ 하차{safe_text(ep_str)}</div>'
+                    if is_w:
+                        if status == "wish":
+                            wish_ep = w_data.get("count", 0)
+                            wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
+                            badge_inner = f'<div class="wish-badge" style="margin-bottom:0;">✓ 보관{safe_text(wish_ep_str)}</div>'
+                        elif status == "dropped":
+                            drop_ep = w_data.get("count", 0)
+                            ep_str = f" ({drop_ep}화)" if drop_ep > 0 else ""
+                            badge_inner = f'<div class="dropped-badge" style="margin-bottom:0;">✖ 하차{safe_text(ep_str)}</div>'
+                        else:
+                            user_rating = w_data.get("rating", 5.0)
+                            user_count = w_data.get("count", 1)
+                            count_str = f" ({user_count}회)" if user_count > 1 else ""
+                            badge_inner = f'<div class="watched-badge" style="margin-bottom:0;">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
                     else:
-                        user_rating = w_data.get("rating", 5.0)
-                        user_count = w_data.get("count", 1)
-                        count_str = f" ({user_count}회)" if user_count > 1 else ""
-                        badge_inner = f'<div class="watched-badge" style="margin-bottom:0;">✓ {user_rating:.1f}점{safe_text(count_str)}</div>'
-                else:
-                    badge_inner = ""
-                badge_html = f'<div class="badge-slot">{badge_inner}</div>'
+                        badge_inner = ""
+                    badge_html = f'<div class="badge-slot">{badge_inner}</div>'
 
-                title = anime["title"]["native"] or anime["title"]["romaji"]
-                a_format = f_map.get(anime.get("format"), anime.get("format") or "Unknown")
-                a_year = anime.get("seasonYear") or "미정"
-                a_season = s_map.get(anime.get("season"), "")
+                    title = anime["title"]["native"] or anime["title"]["romaji"]
+                    a_format = f_map.get(anime.get("format"), anime.get("format") or "Unknown")
+                    a_year = anime.get("seasonYear") or "미정"
+                    a_season = s_map.get(anime.get("season"), "")
 
-                raw_score = anime.get("averageScore")
-                if raw_score:
-                    score_5 = round(raw_score / 20, 1)
-                    stars = "★" * int(score_5) + "☆" * (5 - int(score_5))
-                    score_html = f"<div class='score-box'>{stars} {score_5}</div>"
-                else:
-                    score_html = "<div class='score-box' style='color:#bbb;'>☆☆☆☆☆ 0.0</div>"
-
-                user_comment = w_data.get("comment", "")
-                if st.session_state.show_comments:
-                    if is_w and user_comment:
-                        comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
+                    raw_score = anime.get("averageScore")
+                    if raw_score:
+                        score_5 = round(raw_score / 20, 1)
+                        stars = "★" * int(score_5) + "☆" * (5 - int(score_5))
+                        score_html = f"<div class='score-box'>{stars} {score_5}</div>"
                     else:
-                        comment_html = '<div class="empty-comment-box"></div>'
-                else:
-                    comment_html = ""
+                        score_html = "<div class='score-box' style='color:#bbb;'>☆☆☆☆☆ 0.0</div>"
 
-                cover_img = (
-                    anime.get("coverImage", {}).get("extraLarge")
-                    or anime.get("coverImage", {}).get("large")
-                    or NO_IMG_PORTRAIT
-                )
-                rank_html = ""
-                if show_rank:
-                    rank_num = i + j + 1
-                    rank_cls = f" rank-{rank_num}" if rank_num in (1, 2, 3) else ""
-                    rank_html = f'<div class="trending-rank-badge{rank_cls}">#{rank_num}</div>'
-                st.markdown(
-                    f'<div class="anime-poster-wrap">{rank_html}'
-                    f'<img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
+                    user_comment = w_data.get("comment", "")
+                    if st.session_state.show_comments:
+                        if is_w and user_comment:
+                            comment_html = f'<div class="user-comment-box">{safe_text(user_comment)}</div>'
+                        else:
+                            comment_html = '<div class="empty-comment-box"></div>'
+                    else:
+                        comment_html = ""
 
-                if is_w and status == "wish" and st.session_state.logged_in:
-                    wish_ep = sanitize_count(w_data.get("count", 0), min_val=0, default=0)
-                    wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
-                    with st.container(key=f"wish_row_{key_prefix}_{a_id}_{i}_{j}"):
-                        bc1, bc2, bc3 = st.columns([3.4, 0.9, 0.9], gap="small", vertical_alignment="center")
-                        with bc1:
-                            st.markdown(
-                                f'<div class="wish-badge" style="margin-bottom:0;">✓ 보관{safe_text(wish_ep_str)}</div>',
-                                unsafe_allow_html=True,
-                            )
-                        with bc2:
-                            if st.button(
-                                "－",
-                                key=f"{key_prefix}_wish_minus_{a_id}_{i}_{j}",
-                                disabled=wish_ep <= 0,
-                                use_container_width=True,
-                                help="시청 화수 1 감소",
-                            ):
-                                save_watched_entry(
-                                    a_id,
-                                    w_data.get("rating", 0.0),
-                                    w_data.get("comment", ""),
-                                    max(0, wish_ep - 1),
-                                    "wish",
-                                )
-                        with bc3:
-                            if st.button(
-                                "＋",
-                                key=f"{key_prefix}_wish_plus_{a_id}_{i}_{j}",
-                                use_container_width=True,
-                                help="시청 화수 1 증가",
-                            ):
-                                save_watched_entry(
-                                    a_id,
-                                    w_data.get("rating", 0.0),
-                                    w_data.get("comment", ""),
-                                    wish_ep + 1,
-                                    "wish",
-                                )
-                else:
+                    cover_img = (
+                        anime.get("coverImage", {}).get("extraLarge")
+                        or anime.get("coverImage", {}).get("large")
+                        or NO_IMG_PORTRAIT
+                    )
+                    rank_html = ""
+                    if show_rank:
+                        rank_num = i + j + 1
+                        rank_cls = f" rank-{rank_num}" if rank_num in (1, 2, 3) else ""
+                        rank_html = f'<div class="trending-rank-badge{rank_cls}">#{rank_num}</div>'
                     st.markdown(
-                        f'<div class="anime-card-container">{badge_html}</div>',
+                        f'<div class="anime-poster-wrap">{rank_html}'
+                        f'<img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />'
+                        f'</div>',
                         unsafe_allow_html=True,
                     )
 
-                st.markdown(
-                    f"""
-                <div class="anime-card-container">
-                    <div class='anime-title-box'>{safe_text(title)}</div>
-                    <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px; height: 1.1rem; line-height: 1.1rem;'>{safe_text(a_format)}</div>
-                    <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
-                    {score_html}
-                    {comment_html}
-                </div>
-                """,
-                    unsafe_allow_html=True,
-                )
+                    if is_w and status == "wish" and st.session_state.logged_in:
+                        wish_ep = sanitize_count(w_data.get("count", 0), min_val=0, default=0)
+                        wish_ep_str = f" ({wish_ep}화)" if wish_ep > 0 else ""
+                        with st.container(key=f"wish_row_{key_prefix}_{a_id}_{i}_{j}"):
+                            bc1, bc2, bc3 = st.columns([3.4, 0.9, 0.9], gap="small", vertical_alignment="center")
+                            with bc1:
+                                st.markdown(
+                                    f'<div class="wish-badge" style="margin-bottom:0;">✓ 보관{safe_text(wish_ep_str)}</div>',
+                                    unsafe_allow_html=True,
+                                )
+                            with bc2:
+                                if st.button(
+                                    "－",
+                                    key=f"{key_prefix}_wish_minus_{a_id}_{i}_{j}",
+                                    disabled=wish_ep <= 0,
+                                    use_container_width=True,
+                                    help="시청 화수 1 감소",
+                                ):
+                                    save_watched_entry(
+                                        a_id,
+                                        w_data.get("rating", 0.0),
+                                        w_data.get("comment", ""),
+                                        max(0, wish_ep - 1),
+                                        "wish",
+                                    )
+                            with bc3:
+                                if st.button(
+                                    "＋",
+                                    key=f"{key_prefix}_wish_plus_{a_id}_{i}_{j}",
+                                    use_container_width=True,
+                                    help="시청 화수 1 증가",
+                                ):
+                                    save_watched_entry(
+                                        a_id,
+                                        w_data.get("rating", 0.0),
+                                        w_data.get("comment", ""),
+                                        wish_ep + 1,
+                                        "wish",
+                                    )
+                    else:
+                        st.markdown(
+                            f'<div class="anime-card-container">{badge_html}</div>',
+                            unsafe_allow_html=True,
+                        )
 
-                btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
-                if st.button(btn_modal_label, key=f"{key_prefix}_{a_id}_{i}_{j}", use_container_width=True):
-                    show_anime_modal_dialog(anime)
+                    st.markdown(
+                        f"""
+                    <div class="anime-card-container">
+                        <div class='anime-title-box'>{safe_text(title)}</div>
+                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px; height: 1.1rem; line-height: 1.1rem;'>{safe_text(a_format)}</div>
+                        <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
+                        {score_html}
+                        {comment_html}
+                    </div>
+                    """,
+                        unsafe_allow_html=True,
+                    )
 
-            st.write("")
+                    btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
+                    if st.button(btn_modal_label, key=f"{key_prefix}_{a_id}_{i}_{j}", use_container_width=True):
+                        show_anime_modal_dialog(anime)
+
+                st.write("")
 
 
 anime_list = st.session_state.all_media
@@ -4080,7 +4136,7 @@ st.components.v1.html(
                         triggerClick(entry.target);
                     }
                 }
-            }, { rootMargin: '2000px 0px', threshold: 0.01 });
+            }, { rootMargin: '300px 0px', threshold: 0.01 });
 
             const syncTarget = () => {
                 const btn = findLoadMoreBtn();

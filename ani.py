@@ -1478,10 +1478,6 @@ if "random_media" not in st.session_state:
     st.session_state.random_media = None
 if "is_random_mode" not in st.session_state:
     st.session_state.is_random_mode = False
-if "is_anilab_mode" not in st.session_state:
-    st.session_state.is_anilab_mode = False
-if "anilab_region" not in st.session_state:
-    st.session_state.anilab_region = "global"
 if "page" not in st.session_state:
     st.session_state.page = 1
 if "api_page" not in st.session_state:
@@ -2884,7 +2880,6 @@ with st.sidebar:
         st.query_params["sort"] = "트렌딩순"
         st.session_state.sort_by = "트렌딩순"
         st.session_state.sort_selector = "트렌딩순"
-        st.session_state.is_anilab_mode = False
         st.session_state.is_random_mode = False
         st.session_state.random_media = None
         st.session_state.all_media = []
@@ -2899,12 +2894,6 @@ with st.sidebar:
             genre_filter=[],
             ex_genre_filter=[],
         )
-
-    if st.button("🏆 AniLab 주간 랭킹", use_container_width=True):
-        st.session_state.is_anilab_mode = True
-        st.session_state.is_random_mode = False
-        st.session_state.random_media = None
-        st.rerun()
 
     if st.button("🎲 랜덤 추천 받기", use_container_width=True, type="primary"):
         with st.spinner("랜덤 작품 찾는 중..."):
@@ -2939,17 +2928,15 @@ with st.sidebar:
 
             if random_data:
                 st.session_state.all_media = random_data["media"]
-                st.session_state.is_anilab_mode = False
                 st.session_state.is_random_mode = True
                 st.session_state.random_media = None
                 st.rerun()
             else:
                 st.warning("조건에 맞는 작품이 없습니다.")
 
-    if st.session_state.is_random_mode or st.session_state.is_anilab_mode:
+    if st.session_state.is_random_mode:
         if st.button("🔙 일반 목록으로", use_container_width=True):
             st.session_state.is_random_mode = False
-            st.session_state.is_anilab_mode = False
             st.session_state.all_media = []
             st.rerun()
 
@@ -3012,7 +2999,6 @@ if st.session_state.last_filters != current_filters:
     st.session_state.last_filters = current_filters
     st.session_state.has_next = True
     st.session_state.is_random_mode = False
-    st.session_state.is_anilab_mode = False
     st.session_state.random_media = None
 
 # 데이터 로드 (일반 애니 목록 조회 시)
@@ -3432,171 +3418,6 @@ if new_studio_search:
 
 
 
-# --- AniLab 주간 랭킹 연동 (비공식 HTML 파싱 + 캐시) ---
-ANILAB_REGION_URLS = {
-    "global": "https://anilabb.com/rate/anime",
-    "japan": "https://anilabb.com/rate/anime?region=japan",
-    "overseas": "https://anilabb.com/rate/anime?region=overseas",
-}
-
-
-def _strip_html_to_lines(raw_html):
-    cleaned = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", "\n", raw_html)
-    cleaned = re.sub(r"(?i)<br\s*/?>", "\n", cleaned)
-    cleaned = re.sub(r"(?i)</(p|div|li|h[1-6]|tr|section|article)>", "\n", cleaned)
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-    cleaned = html.unescape(cleaned)
-    return [re.sub(r"\s+", " ", line).strip() for line in cleaned.splitlines() if line.strip()]
-
-
-@st.cache_data(ttl=3600)
-def fetch_anilab_weekly_ranking(region="global", page=1):
-    base_url = ANILAB_REGION_URLS.get(region, ANILAB_REGION_URLS["global"])
-    if page > 1:
-        sep = "&" if "?" in base_url else "?"
-        url = f"{base_url}{sep}page={page}"
-    else:
-        url = base_url
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "ja,ko;q=0.9,en;q=0.8",
-    }
-    try:
-        resp = get_http_session().get(url, headers=headers, timeout=12)
-        if resp.status_code != 200:
-            return {"week": "", "items": [], "url": url, "error": f"HTTP {resp.status_code}"}
-        resp.encoding = resp.apparent_encoding or "utf-8"
-        raw_html = resp.text
-    except Exception as e:
-        return {"week": "", "items": [], "url": url, "error": str(e)}
-
-    lines = _strip_html_to_lines(raw_html)
-    week_label = ""
-    for line in lines[:120]:
-        m_week = re.search(r"(\d{1,2}月\d{1,2}日[〜～~\-]\d{1,2}(?:月\d{1,2})?日,\s*\d{4})", line)
-        if m_week:
-            week_label = m_week.group(1)
-            break
-
-    items_by_rank = {}
-    start_idx = 0
-    for idx, line in enumerate(lines):
-        if week_label and week_label in line:
-            start_idx = idx
-            break
-    if start_idx == 0:
-        for idx, line in enumerate(lines):
-            if line == "1位":
-                start_idx = max(0, idx - 1)
-                break
-
-    expected_min = (page - 1) * 20 + 1
-    expected_max = page * 20
-    n = len(lines)
-    i = start_idx
-    while i < n:
-        m_rank = re.fullmatch(r"(\d{1,3})位", lines[i])
-        if m_rank:
-            rank = int(m_rank.group(1))
-            if expected_min <= rank <= expected_max and rank not in items_by_rank:
-                title = ""
-                score = None
-                votes = None
-                j = i + 1
-                limit = min(n, i + 40)
-                while j < limit:
-                    cur = lines[j]
-                    if j > i + 2 and re.fullmatch(r"(\d{1,3})位", cur):
-                        # 다음 순위 항목 시작 (지역 순위 라벨 직후는 제외)
-                        prev_l = lines[j - 1]
-                        if prev_l not in ("グローバル", "日本", "海外"):
-                            break
-                    if not title:
-                        if cur not in ("グローバル", "日本", "海外", "評価") and not cur.startswith("©") and len(cur) >= 2:
-                            title = cur
-                    if score is None:
-                        m_score = re.search(r"(\d+(?:\.\d+)?)\s*/\s*10", cur)
-                        if m_score:
-                            score = float(m_score.group(1))
-                    if votes is None:
-                        m_votes = re.search(r"([\d,]+)\s*票", cur)
-                        if m_votes:
-                            votes = int(m_votes.group(1).replace(",", ""))
-                    j += 1
-                if title and (score is not None or votes is not None):
-                    items_by_rank[rank] = {
-                        "rank": rank,
-                        "title": title,
-                        "score": score,
-                        "votes": votes,
-                    }
-        i += 1
-
-    items = [items_by_rank[k] for k in sorted(items_by_rank.keys())]
-    if not items:
-        return {
-            "week": week_label,
-            "items": [],
-            "url": url,
-            "error": "AniLab 페이지에서 랭킹 항목을 파싱하지 못했습니다. (HTML 구조 변경 또는 차단 가능)",
-        }
-    return {"week": week_label, "items": items, "url": url, "error": None}
-
-
-@st.cache_data(ttl=604800)
-def match_anilab_title_to_anilist(title):
-    if not title:
-        return None
-    media_fields = """
-    id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format genres
-    studios(isMain: true) { nodes { id name } }
-    """
-    query = f"""
-    query ($q: String) {{
-      Page(page: 1, perPage: 3) {{
-        media(search: $q, type: ANIME, format_not: MUSIC, sort: POPULARITY_DESC) {{
-          {media_fields}
-        }}
-      }}
-    }}
-    """
-    candidates = [title.strip()]
-    no_sub = re.sub(r"\s*[～〜~].*$", "", title).strip()
-    if no_sub and no_sub != title.strip():
-        candidates.append(no_sub)
-    no_season = re.sub(r"\s*(第\d+期|Season\s*\d+|\d+(?:st|nd|rd|th)\s*season|\d+期)$", "", no_sub, flags=re.I).strip()
-    if no_season and no_season not in candidates:
-        candidates.append(no_season)
-
-    def _norm(s):
-        return re.sub(r"[\s　・：:／/!！?？「」『』()（）]+", "", (s or "").lower())
-
-    target_norm = _norm(title)
-    for cand in candidates:
-        data, _err = safe_anilist_request(query, {"q": cand})
-        media_list = (data or {}).get("Page", {}).get("media") or []
-        if not media_list:
-            continue
-        for m in media_list:
-            mt = m.get("title") or {}
-            if _norm(mt.get("native")) == target_norm or _norm(mt.get("romaji")) == target_norm:
-                return m
-        return media_list[0]
-    return None
-
-
-def match_anilab_items_parallel(items):
-    titles = [it["title"] for it in items]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-        matched_list = list(executor.map(match_anilab_title_to_anilist, titles))
-    return matched_list
-
-
 # 7. 메인 화면 렌더링
 def render_anime_card_grid(items, key_prefix, show_rank=False):
     f_map = {
@@ -3754,9 +3575,7 @@ else:
 
 h_col1, h_col2 = st.columns([4, 1])
 with h_col1:
-    if st.session_state.is_anilab_mode:
-        st.title("🏆 AniLab 주간 랭킹", anchor=False)
-    elif st.session_state.is_random_mode:
+    if st.session_state.is_random_mode:
         st.title(f"🎲 랜덤 추천 결과 ({total_loaded}개)", anchor=False)
     elif new_va_search:
         st.title(
@@ -3791,7 +3610,7 @@ with h_col1:
 
 with h_col2:
     st.write("<div style='height: 20px;'></div>", unsafe_allow_html=True)
-    if not st.session_state.is_random_mode and not st.session_state.is_anilab_mode:
+    if not st.session_state.is_random_mode:
         available_sorts = list(sort_map.keys())
         current_sort = st.session_state.sort_by
         if current_sort not in available_sorts:
@@ -3821,70 +3640,8 @@ with h_col2:
 
 st.divider()
 
-# --- AniLab 주간 랭킹 화면 ---
-if st.session_state.is_anilab_mode:
-    region_labels = {"global": "글로벌", "japan": "일본", "overseas": "해외"}
-    selected_region_label = st.radio(
-        "랭킹 지역",
-        list(region_labels.values()),
-        index=list(region_labels.keys()).index(st.session_state.anilab_region),
-        horizontal=True,
-        key="anilab_region_radio",
-        label_visibility="collapsed",
-    )
-    selected_region = next(k for k, v in region_labels.items() if v == selected_region_label)
-    st.session_state.anilab_region = selected_region
-
-    with st.spinner("AniLab 주간 랭킹 불러오는 중..."):
-        anilab_res = fetch_anilab_weekly_ranking(selected_region, page=1)
-
-    if anilab_res["error"]:
-        st.warning(f"AniLab 랭킹을 불러오지 못했습니다: {anilab_res['error']}")
-        st.markdown(f"[AniLab {selected_region_label} 주간 랭킹 직접 보기]({anilab_res['url']})")
-    else:
-        week_txt = f"기준 주간: **{anilab_res['week']}** · " if anilab_res["week"] else ""
-        st.caption(f"{week_txt}매주 일요일 22:00 업데이트 · [AniLab 원본 페이지]({anilab_res['url']})")
-
-        raw_items = anilab_res["items"]
-        with st.spinner("AniList 작품 정보와 매칭 중..."):
-            matched_media_list = match_anilab_items_parallel(raw_items)
-
-        matched_cards = []
-        unmatched_rows = []
-        summary_rows = []
-        for it, m in zip(raw_items, matched_media_list):
-            score_txt = f"{it['score']:.1f}/10" if it["score"] is not None else "-"
-            votes_txt = f"{it['votes']:,}표" if it["votes"] is not None else "-"
-            summary_rows.append(
-                {
-                    "순위": f"#{it['rank']}",
-                    "작품명": it["title"],
-                    "AniLab 평점": score_txt,
-                    "투표수": votes_txt,
-                    "AniList 매칭": "✓" if m else "미매칭",
-                }
-            )
-            if m:
-                matched_cards.append(m)
-            else:
-                unmatched_rows.append(it)
-
-        if matched_cards:
-            render_anime_card_grid(matched_cards, key_prefix="btn_anilab_open_dlg", show_rank=True)
-        else:
-            st.info("AniList와 자동 매칭된 작품이 없습니다.")
-
-        with st.expander(f"📋 AniLab {selected_region_label} 주간 랭킹 요약표 ({len(raw_items)}개)"):
-            st.dataframe(summary_rows, use_container_width=True, hide_index=True)
-
-        if unmatched_rows:
-            st.caption(
-                "AniList 자동 매칭이 되지 않은 항목: "
-                + ", ".join(f"#{u['rank']} {u['title']}" for u in unmatched_rows)
-            )
-
 # --- 성우 검색 결과 렌더링 ---
-elif new_va_search:
+if new_va_search:
     if not filtered_va_groups:
         st.info("조건에 맞는 성우의 출연 정보가 없습니다.")
     else:
@@ -4263,6 +4020,93 @@ st.components.v1.html(
             doc.addEventListener('touchcancel', onCancel, { passive: true, capture: true });
 
             pWin.__animeSwipeState = { doc, onStart, onEnd, onCancel };
+        })();
+
+        // 스크롤 하단 도달 시 "작품 더 보기" / "🎲 랜덤 작품 더 보기" 버튼 자동 클릭 (무한 스크롤)
+        (() => {
+            const pWin = window.parent;
+            const doc = pWin.document;
+
+            if (pWin.__animeInfiniteScrollState) {
+                const prev = pWin.__animeInfiniteScrollState;
+                try {
+                    if (prev.observer) prev.observer.disconnect();
+                    if (prev.domObserver) prev.domObserver.disconnect();
+                    if (prev.timer) pWin.clearTimeout(prev.timer);
+                } catch (_) {}
+            }
+
+            const state = {
+                observer: null,
+                domObserver: null,
+                timer: null,
+                observedBtn: null,
+                lastClickAt: 0,
+                lastClickedBtn: null,
+            };
+
+            const findLoadMoreBtn = () => {
+                const buttons = doc.querySelectorAll('button');
+                for (const b of buttons) {
+                    if (b.disabled) continue;
+                    const txt = (b.textContent || '').trim();
+                    if (txt === '작품 더 보기' || txt === '🎲 랜덤 작품 더 보기') {
+                        return b;
+                    }
+                }
+                return null;
+            };
+
+            const isBusy = () => {
+                const status = doc.querySelector('[data-testid="stStatusWidget"]');
+                if (!status) return false;
+                const txt = (status.textContent || '').toLowerCase();
+                return txt.includes('running') || txt.includes('실행');
+            };
+
+            const triggerClick = (btn) => {
+                const now = Date.now();
+                if (!btn || btn.disabled || isBusy()) return;
+                if (now - state.lastClickAt < 1500) return;
+                if (state.lastClickedBtn === btn && now - state.lastClickAt < 5000) return;
+                state.lastClickAt = now;
+                state.lastClickedBtn = btn;
+                btn.click();
+            };
+
+            const observer = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    if (entry.isIntersecting) {
+                        triggerClick(entry.target);
+                    }
+                }
+            }, { rootMargin: '300px 0px', threshold: 0.01 });
+
+            const syncTarget = () => {
+                const btn = findLoadMoreBtn();
+                if (btn === state.observedBtn) return;
+                if (state.observedBtn) {
+                    observer.unobserve(state.observedBtn);
+                }
+                state.observedBtn = btn;
+                if (btn) {
+                    observer.observe(btn);
+                }
+            };
+
+            syncTarget();
+            const domObserver = new MutationObserver(() => {
+                if (state.timer) return;
+                state.timer = pWin.setTimeout(() => {
+                    state.timer = null;
+                    syncTarget();
+                }, 200);
+            });
+            domObserver.observe(doc.body, { childList: true, subtree: true });
+
+            state.observer = observer;
+            state.domObserver = domObserver;
+            pWin.__animeInfiniteScrollState = state;
         })();
     </script>
 """,

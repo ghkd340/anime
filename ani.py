@@ -1546,6 +1546,10 @@ if "random_media" not in st.session_state:
     st.session_state.random_media = None
 if "is_random_mode" not in st.session_state:
     st.session_state.is_random_mode = False
+if "pending_scroll_top" not in st.session_state:
+    st.session_state.pending_scroll_top = False
+if "scroll_top_nonce" not in st.session_state:
+    st.session_state.scroll_top_nonce = 0
 if "page" not in st.session_state:
     st.session_state.page = 1
 if "api_page" not in st.session_state:
@@ -3020,9 +3024,14 @@ with st.sidebar:
 
     st.divider()
     if st.button("🔥 트렌딩 랭킹 보기", use_container_width=True):
-        for _k in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres"]:
+        _now = datetime.now()
+        _curr_year = _now.year
+        _curr_season_label = f"{((_now.month - 1) // 3) + 1}분기"
+        for _k in ["q", "va", "char", "studio", "genres", "ex_genres"]:
             if _k in st.query_params:
                 del st.query_params[_k]
+        st.query_params["year"] = str(_curr_year)
+        st.query_params["season"] = _curr_season_label
         st.query_params["sort"] = "트렌딩순"
         st.session_state.sort_by = "트렌딩순"
         st.session_state.sort_selector = "트렌딩순"
@@ -3035,8 +3044,8 @@ with st.sidebar:
         queue_filter_update(
             unified_search_input="",
             search_type_select="제목",
-            year_filter="전체",
-            season_filter="전체",
+            year_filter=_curr_year,
+            season_filter=_curr_season_label,
             genre_filter=[],
             ex_genre_filter=[],
         )
@@ -3139,6 +3148,9 @@ elif 0 <= _ni < len(_nh) and _nh[_ni] != _curr_nav_snapshot:
     st.session_state.nav_index = len(_nh) - 1
 
 if st.session_state.last_filters != current_filters:
+    if st.session_state.last_filters is not None and st.session_state.last_filters != {}:
+        st.session_state.pending_scroll_top = True
+        st.session_state.scroll_top_nonce += 1
     st.session_state.all_media = []
     st.session_state.page = 1
     st.session_state.api_page = 1
@@ -4255,3 +4267,31 @@ st.components.v1.html(
 """,
     height=0,
 )
+
+# --- 필터 변경 시 페이지 맨 위로 스크롤 ---
+if st.session_state.get("pending_scroll_top"):
+    st.session_state.pending_scroll_top = False
+    _nonce = st.session_state.get("scroll_top_nonce", 0)
+    st.components.v1.html(
+        f"""
+        <script>
+            // nonce: {_nonce}
+            (() => {{
+                const pWin = window.parent;
+                const doc = pWin.document;
+                const scrollTopNow = () => {{
+                    try {{ pWin.scrollTo({{ top: 0, behavior: 'smooth' }}); }} catch (_) {{ pWin.scrollTo(0, 0); }}
+                    const targets = doc.querySelectorAll(
+                        '[data-testid="stAppViewContainer"], section.main, [data-testid="stMain"], .main, html, body'
+                    );
+                    targets.forEach((el) => {{
+                        try {{ el.scrollTo({{ top: 0, behavior: 'smooth' }}); }} catch (_) {{ el.scrollTop = 0; }}
+                    }});
+                }};
+                scrollTopNow();
+                pWin.setTimeout(scrollTopNow, 150);
+            }})();
+        </script>
+        """,
+        height=0,
+    )

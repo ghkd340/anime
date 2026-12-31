@@ -1,3 +1,4 @@
+```python
 import base64
 import concurrent.futures
 from datetime import datetime, timedelta
@@ -49,6 +50,7 @@ st.markdown(
 <style>
     .main .block-container { padding-top: 2rem; }
     .anime-poster-wrap {
+        position: relative;
         width: 100%;
         height: 500px;
         border-radius: 12px;
@@ -57,6 +59,24 @@ st.markdown(
         background-color: #1e232d;
         margin-bottom: 12px;
     }
+    .trending-rank-badge {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        z-index: 2;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 0.9rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        color: #ffffff;
+        background: rgba(15, 20, 30, 0.82);
+        backdrop-filter: blur(4px);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+    .trending-rank-badge.rank-1 { background: rgba(245, 179, 1, 0.95); color: #1b1b1b; }
+    .trending-rank-badge.rank-2 { background: rgba(192, 199, 209, 0.95); color: #1b1b1b; }
+    .trending-rank-badge.rank-3 { background: rgba(205, 127, 50, 0.95); color: #ffffff; }
     .anime-poster-img {
         width: 100% !important;
         height: 100% !important;
@@ -2853,6 +2873,28 @@ with st.sidebar:
     s_rating = 0.0
 
     st.divider()
+    if st.button("🔥 트렌딩 랭킹 보기", use_container_width=True):
+        for _k in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres"]:
+            if _k in st.query_params:
+                del st.query_params[_k]
+        st.query_params["sort"] = "트렌딩순"
+        st.session_state.sort_by = "트렌딩순"
+        st.session_state.sort_selector = "트렌딩순"
+        st.session_state.is_random_mode = False
+        st.session_state.random_media = None
+        st.session_state.all_media = []
+        st.session_state.page = 1
+        st.session_state.api_page = 1
+        st.session_state.has_next = True
+        queue_filter_update(
+            unified_search_input="",
+            search_type_select="제목",
+            year_filter="전체",
+            season_filter="전체",
+            genre_filter=[],
+            ex_genre_filter=[],
+        )
+
     if st.button("🎲 랜덤 추천 받기", use_container_width=True, type="primary"):
         with st.spinner("랜덤 작품 찾는 중..."):
             target_ids = None
@@ -2899,7 +2941,7 @@ with st.sidebar:
             st.rerun()
 
 # 정렬 옵션 설정
-sort_map = {"인기도순": "POPULARITY_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}
+sort_map = {"인기도순": "POPULARITY_DESC", "트렌딩순": "TRENDING_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}
 if st.session_state.logged_in and only_w:
     sort_map["내 평점순"] = "MY_SCORE_DESC"
     sort_map["시청 순서순"] = "WATCH_AT_DESC"
@@ -3376,7 +3418,7 @@ if new_studio_search:
 
 
 # 7. 메인 화면 렌더링
-def render_anime_card_grid(items, key_prefix):
+def render_anime_card_grid(items, key_prefix, show_rank=False):
     f_map = {
         "TV": "TV",
         "TV_SHORT": "TV (Short)",
@@ -3443,9 +3485,15 @@ def render_anime_card_grid(items, key_prefix):
                     or anime.get("coverImage", {}).get("large")
                     or NO_IMG_PORTRAIT
                 )
+                rank_html = ""
+                if show_rank:
+                    rank_num = i + j + 1
+                    rank_cls = f" rank-{rank_num}" if rank_num in (1, 2, 3) else ""
+                    rank_html = f'<div class="trending-rank-badge{rank_cls}">#{rank_num}</div>'
                 st.markdown(
                     f"""
                 <div class="anime-poster-wrap">
+                    {rank_html}
                     <img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />
                 </div>
                 """,
@@ -3545,6 +3593,14 @@ with h_col1:
         st.title(f"🏢 '{new_studio_search}' 제작 작품 ({total_loaded}개)", anchor=False)
     elif new_search:
         st.title(f"🔍 '{new_search}' 검색 결과 ({total_loaded}개)", anchor=False)
+    elif st.session_state.sort_by == "트렌딩순":
+        title_parts = []
+        if s_year:
+            title_parts.append(str(s_year))
+        if s_season_label != "전체":
+            title_parts.append(s_season_label)
+        prefix = " ".join(title_parts) + " " if title_parts else ""
+        st.title(f"🔥 {prefix}트렌딩 랭킹 ({total_loaded}개)", anchor=False)
     else:
         title_parts = []
         if s_year:
@@ -3740,7 +3796,15 @@ else:
     if not anime_list:
         st.info("데이터가 없습니다.")
     else:
-        render_anime_card_grid(anime_list, key_prefix="btn_open_dlg")
+        render_anime_card_grid(
+            anime_list,
+            key_prefix="btn_open_dlg",
+            show_rank=(
+                not st.session_state.is_random_mode
+                and not new_search
+                and st.session_state.sort_by == "트렌딩순"
+            ),
+        )
 
         # 하단 네비게이션 로직
         st.write("---")
@@ -3963,3 +4027,4 @@ st.components.v1.html(
 """,
     height=0,
 )
+```

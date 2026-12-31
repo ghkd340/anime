@@ -5078,16 +5078,15 @@ if st.session_state.is_taste_mode:
     with st.container(key="auto_load_trigger_taste"):
         _taste_more_clicked = st.button("🔄 다른 추천 보기", use_container_width=True, key="btn_taste_more")
     if _taste_more_clicked:
-        with st.spinner("다른 추천 작품 불러오는 중..."):
-            existing_ids = {int(m["id"]) for m in (st.session_state.taste_media or []) if m.get("id")}
-            skip_all = set(st.session_state.taste_seen_ids or set()) | existing_ids
-            t_profile, t_items = fetch_taste_recommendations(
-                st.session_state.watched_list or {},
-                include_adult=s_adult,
-                max_results=24,
-                shuffle_seeds=True,
-                skip_ids=skip_all,
-            )
+        existing_ids = {int(m["id"]) for m in (st.session_state.taste_media or []) if m.get("id")}
+        skip_all = set(st.session_state.taste_seen_ids or set()) | existing_ids
+        t_profile, t_items = fetch_taste_recommendations(
+            st.session_state.watched_list or {},
+            include_adult=s_adult,
+            max_results=24,
+            shuffle_seeds=True,
+            skip_ids=skip_all,
+        )
         if t_profile and t_items:
             appended = [m for m in t_items if m.get("id") and int(m["id"]) not in existing_ids]
             if appended:
@@ -5273,7 +5272,7 @@ else:
             with st.container(key="auto_load_trigger_random"):
                 _rand_more_clicked = st.button("🎲 랜덤 작품 더 보기", use_container_width=True, key="btn_rand_more")
             if _rand_more_clicked:
-                with st.spinner("새로운 랜덤 작품 찾는 중..."):
+                if True:
                     target_ids = None
                     exclude_ids = None
                     exclude_id_set = None

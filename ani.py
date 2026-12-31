@@ -2860,7 +2860,7 @@ with st.sidebar:
     apply_pending_updates_before_widgets()
 
     def reset_all_filters():
-        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch", "adult", "sort"]:
+        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch", "sort", "tab"]:
             if key in st.query_params:
                 del st.query_params[key]
 
@@ -2872,9 +2872,9 @@ with st.sidebar:
         st.session_state.genre_filter = []
         st.session_state.ex_genre_filter = []
         st.session_state.watch_filter = "전체"
-        st.session_state.adult_filter = False
         st.session_state.sort_by = "인기도순"
         st.session_state.sort_selector = "인기도순"
+        st.session_state.release_tab = "all"
 
         st.session_state.all_media = []
         st.session_state.page = 1
@@ -3174,18 +3174,6 @@ with st.sidebar:
                 st.rerun()
             else:
                 st.warning("조건에 맞는 작품이 없습니다.")
-
-    if st.session_state.is_random_mode or st.session_state.release_tab != "all":
-        if st.button("🔙 일반 목록으로", use_container_width=True):
-            st.session_state.is_random_mode = False
-            st.session_state.release_tab = "all"
-            if "tab" in st.query_params:
-                del st.query_params["tab"]
-            st.session_state.all_media = []
-            st.session_state.page = 1
-            st.session_state.api_page = 1
-            st.session_state.has_next = True
-            st.rerun()
 
 # 정렬 옵션 설정
 sort_map = {"인기도순": "POPULARITY_DESC", "트렌딩순": "TRENDING_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}

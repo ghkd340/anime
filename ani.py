@@ -2107,6 +2107,135 @@ def _dedupe_by_series(items, limit):
     return out
 
 
+def _fit_ridge_taste_weights(watched_map, rated_items, neg_candidates, alpha=6.0):
+    """내 평점/하차 데이터로 장르·제작사·연대 L2 정규화 Ridge 회귀 가중치 학습."""
+    try:
+        import numpy as np
+    except Exception:
+        return {}
+
+    samples = []
+    for _aid, rating, count, meta in rated_items:
+        samples.append((meta, rating_to_taste_weight(rating, count)))
+    for aid, eff_r, _cnt, meta in neg_candidates:
+        if (watched_map.get(aid) or {}).get("status") == "dropped":
+            samples.append((meta, min(-3.0, rating_to_taste_weight(eff_r, 1))))
+
+    if len(samples) < 20:
+        return {}
+
+    # 2회 이상 등장한 피처만 사용해 1편짜리 희소 노이즈 방지
+    feat_freq = {}
+    sample_feats = []
+    targets = []
+    for meta, y_val in samples:
+        feats = set()
+        for g in meta.get("genres") or []:
+            if g:
+                feats.add(f"g:{g}")
+        raw_studios = meta.get("studios") or []
+        studio_nodes = raw_studios.get("nodes") or [] if isinstance(raw_studios, dict) else raw_studios
+        for st_node in studio_nodes:
+            if isinstance(st_node, dict) and st_node.get("name"):
+                feats.add(f"s:{st_node['name']}")
+        yr = _extract_media_year(meta)
+        if yr is not None:
+            feats.add(f"e:{(yr // 5) * 5}")
+        if not feats:
+            continue
+        for fkey in feats:
+            feat_freq[fkey] = feat_freq.get(fkey, 0) + 1
+        sample_feats.append(feats)
+        targets.append(float(y_val))
+
+    vocab = sorted(k for k, c in feat_freq.items() if c >= 2)
+    if len(vocab) < 3 or len(sample_feats) < 20:
+        return {}
+    f_idx = {k: i for i, k in enumerate(vocab)}
+    n, d = len(sample_feats), len(vocab)
+    X = np.zeros((n, d), dtype=np.float64)
+    y = np.asarray(targets, dtype=np.float64)
+    y = y - float(y.mean())
+    for row_i, feats in enumerate(sample_feats):
+        for fkey in feats:
+            j = f_idx.get(fkey)
+            if j is not None:
+                X[row_i, j] = 1.0
+    try:
+        A = X.T @ X + alpha * np.eye(d, dtype=np.float64)
+        b = X.T @ y
+        w = np.linalg.solve(A, b)
+    except Exception:
+        return {}
+    return {k: float(w[i]) for i, k in enumerate(vocab)}
+
+
+def _mmr_rerank(scored_items, lambda_val=0.72, top_k=24):
+    """MMR(Maximal Marginal Relevance) 리랭킹으로 정확도와 다양성 균형 확보."""
+    if len(scored_items) <= 2:
+        return scored_items[:top_k]
+
+    def _feat_set(m):
+        fs = set()
+        for g in m.get("genres") or []:
+            fs.add(f"g:{g}")
+        for st in ((m.get("studios") or {}).get("nodes") or []):
+            if st and st.get("name"):
+                fs.add(f"s:{st['name']}")
+        for tg in m.get("tags") or []:
+            if not tg or tg.get("isMediaSpoiler") or tg.get("isGeneralSpoiler"):
+                continue
+            tn = tg.get("name")
+            tr = int(tg.get("rank") or 0)
+            if tn and tn not in _GENERIC_TASTE_TAGS and tr >= 60:
+                fs.add(f"t:{tn}")
+        yr = _extract_media_year(m)
+        if yr is not None:
+            fs.add(f"e:{(yr // 5) * 5}")
+        return fs
+
+    rels_raw = [float(sc) for sc, _m, _rsn in scored_items]
+    r_min, r_max = min(rels_raw), max(rels_raw)
+    r_span = (r_max - r_min) if (r_max - r_min) > 1e-6 else 1.0
+    rels = [(r - r_min) / r_span for r in rels_raw]
+    feats = [_feat_set(m) for _sc, m, _rsn in scored_items]
+
+    remaining = list(range(len(scored_items)))
+    selected = []
+
+    # 1순위 작품은 순수 관련성 최고점 유지
+    first = max(remaining, key=lambda idx: rels[idx])
+    selected.append(first)
+    remaining.remove(first)
+
+    while remaining and len(selected) < top_k:
+        best_idx = None
+        best_mmr = -1e9
+        for idx in remaining:
+            fi = feats[idx]
+            max_sim = 0.0
+            if fi:
+                for s_idx in selected:
+                    fs = feats[s_idx]
+                    if not fs:
+                        continue
+                    inter = len(fi & fs)
+                    if inter > 0:
+                        sim = inter / len(fi | fs)
+                        if sim > max_sim:
+                            max_sim = sim
+            mmr = lambda_val * rels[idx] - (1.0 - lambda_val) * max_sim
+            if mmr > best_mmr:
+                best_mmr = mmr
+                best_idx = idx
+        if best_idx is None:
+            break
+        selected.append(best_idx)
+        remaining.remove(best_idx)
+
+    return [scored_items[idx] for idx in selected]
+
+
 def compute_taste_profile(watched_map, meta_map):
     rated_items = []
     neg_candidates = []
@@ -2201,11 +2330,14 @@ def compute_taste_profile(watched_map, meta_map):
         if w > 0
     ][:3]
 
+    ridge_weights = _fit_ridge_taste_weights(watched_map, rated_items, neg_candidates, alpha=6.0)
+
     return {
         "mean_rating": round(mean_rating, 2),
         "genre_weights": genre_weights,
         "studio_weights": studio_weights,
         "era_weights": era_weights,
+        "ridge_weights": ridge_weights,
         "pref_year": round(pref_year, 1) if pref_year is not None else None,
         "top_genres": top_genres,
         "top_studios": top_studios,
@@ -2524,7 +2656,7 @@ def _resolve_series_roots(scored_candidates, exclude_set, include_adult, media_f
             best_by_root[root_id] = (score, root_m, rsn)
 
     resolved = sorted(best_by_root.values(), key=lambda x: x[0], reverse=True)
-    return [(m, rsn) for _sc, m, rsn in resolved]
+    return resolved
 
 
 def _short_title(media_or_meta, max_len=12):
@@ -2703,6 +2835,8 @@ def fetch_taste_recommendations(
     gw = profile["genre_weights"]
     sw = profile["studio_weights"]
     ew = profile.get("era_weights") or {}
+    rw_map = profile.get("ridge_weights") or {}
+    max_rw = max((abs(v) for v in rw_map.values()), default=1.0) or 1.0
     pref_year = profile.get("pref_year")
     max_gw = max((abs(v) for v in gw.values()), default=1.0) or 1.0
     max_sw = max((abs(v) for v in sw.values()), default=1.0) or 1.0
@@ -2764,8 +2898,27 @@ def fetch_taste_recommendations(
                 prox = math.exp(-0.5 * ((dist / 4.5) ** 2))
                 y_score += 0.6 * (prox - 0.5)
 
+        # Ridge 회귀 학습 가중치 보정 (장르·제작사·연대 상관관계 및 표본 희소성 보정)
+        ridge_score = 0.0
+        if rw_map:
+            r_sum = 0.0
+            for g in m.get("genres") or []:
+                r_sum += rw_map.get(f"g:{g}", 0.0)
+            for sn in st_names:
+                r_sum += rw_map.get(f"s:{sn}", 0.0)
+            if cand_yr is not None:
+                r_sum += rw_map.get(f"e:{(cand_yr // 5) * 5}", 0.0)
+            ridge_score = 1.4 * (r_sum / max_rw)
+
         avg_s = float(m.get("averageScore") or 70)
         q_score = (avg_s - 70.0) * 0.05
+
+        # 세렌디피티(인기도 편향 완화): 고평점이면서 덜 알려진 숨은 명작에 가점
+        pop = float(m.get("popularity") or 50000)
+        pop_log = math.log10(max(pop, 100.0))
+        quality_factor = max(0.0, min(1.0, (avg_s - 68.0) / 18.0))
+        serendipity_score = max(-0.55, min(0.65, quality_factor * (4.8 - pop_log) * 0.45))
+
         seen_penalty = -5.0 if (skip_set and cid in skip_set) else 0.0
         total_score = (
             collab_scores.get(cid, 0.0)
@@ -2774,7 +2927,9 @@ def fetch_taste_recommendations(
             + stf_score
             + t_score
             + y_score
+            + ridge_score
             + q_score
+            + serendipity_score
             + seen_penalty
         )
 
@@ -2799,14 +2954,18 @@ def fetch_taste_recommendations(
     # 4) 속편/파생작을 시리즈 첫 TV/ONA 작품으로 치환 + 중복 제거
     resolved = _resolve_series_roots(scored, exclude_set, include_adult, media_fields, max_results)
     if skip_set:
-        fresh = [pair for pair in resolved if int(pair[0]["id"]) not in skip_set]
-        seen = [pair for pair in resolved if int(pair[0]["id"]) in skip_set]
-        resolved = fresh + seen
+        fresh = [item for item in resolved if int(item[1]["id"]) not in skip_set]
+        seen = [item for item in resolved if int(item[1]["id"]) in skip_set]
+        # 신선한 후보들 안에서 MMR 다양성 리랭킹 수행
+        reranked_fresh = _mmr_rerank(fresh, lambda_val=0.72, top_k=max_results)
+        need_more = max(0, max_results - len(reranked_fresh))
+        top_triples = reranked_fresh + (_mmr_rerank(seen, lambda_val=0.72, top_k=need_more) if need_more > 0 else [])
+    else:
+        top_triples = _mmr_rerank(resolved, lambda_val=0.72, top_k=max_results)
 
-    top_pairs = resolved[:max_results]
-    reasons = {int(m["id"]): rsn for m, rsn in top_pairs if m.get("id") and rsn}
+    reasons = {int(m["id"]): rsn for _sc, m, rsn in top_triples if m.get("id") and rsn}
     profile["reasons"] = reasons
-    return profile, [m for m, _rsn in top_pairs]
+    return profile, [m for _sc, m, _rsn in top_triples]
 
 def save_watched_entry(a_id, u_score, u_comment, u_count, status, watch_history=None):
     now_dt = datetime.now()

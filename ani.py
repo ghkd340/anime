@@ -1546,9 +1546,30 @@ if "random_media" not in st.session_state:
     st.session_state.random_media = None
 if "is_random_mode" not in st.session_state:
     st.session_state.is_random_mode = False
+_ANILIST_SEASONS = ["WINTER", "SPRING", "SUMMER", "FALL"]
+
+
+def _get_next_anime_season(year, season_idx):
+    season_idx += 1
+    if season_idx >= 4:
+        return year + 1, 0
+    return year, season_idx
+
+
+def _get_initial_upcoming_cursor():
+    _n = datetime.now()
+    return _get_next_anime_season(_n.year, (_n.month - 1) // 3)
+
+
 if "release_tab" not in st.session_state:
     _url_tab = st.query_params.get("tab", "all")
     st.session_state.release_tab = _url_tab if _url_tab in ("upcoming", "announced") else "all"
+if "upcoming_cursor" not in st.session_state:
+    st.session_state.upcoming_cursor = _get_initial_upcoming_cursor()
+if "upcoming_seasons_done" not in st.session_state:
+    st.session_state.upcoming_seasons_done = 0
+if "upcoming_empty_streak" not in st.session_state:
+    st.session_state.upcoming_empty_streak = 0
 if "pending_scroll_top" not in st.session_state:
     st.session_state.pending_scroll_top = False
 if "scroll_top_nonce" not in st.session_state:
@@ -3071,10 +3092,12 @@ with st.sidebar:
                     if _k in st.query_params:
                         del st.query_params[_k]
                 st.query_params["tab"] = "upcoming"
-                st.query_params["sort"] = "방영일 임박순"
                 st.session_state.release_tab = "upcoming"
-                st.session_state.sort_by = "방영일 임박순"
-                st.session_state.sort_selector = "방영일 임박순"
+                st.session_state.upcoming_cursor = _get_initial_upcoming_cursor()
+                st.session_state.upcoming_seasons_done = 0
+                st.session_state.upcoming_empty_streak = 0
+                st.session_state.sort_by = "인기도순"
+                st.session_state.sort_selector = "인기도순"
                 st.session_state.is_random_mode = False
                 st.session_state.random_media = None
                 st.session_state.all_media = []
@@ -3229,6 +3252,9 @@ if st.session_state.last_filters != current_filters:
     st.session_state.all_media = []
     st.session_state.page = 1
     st.session_state.api_page = 1
+    st.session_state.upcoming_cursor = _get_initial_upcoming_cursor()
+    st.session_state.upcoming_seasons_done = 0
+    st.session_state.upcoming_empty_streak = 0
     st.session_state.last_filters = current_filters
     st.session_state.has_next = True
     st.session_state.is_random_mode = False
@@ -3435,11 +3461,15 @@ if (
             attempts += 1
             curr_rel_tab = st.session_state.release_tab
             api_status = "NOT_YET_RELEASED" if curr_rel_tab in ("upcoming", "announced") else None
-            api_sdg = (
-                int((datetime.now() - timedelta(days=1)).strftime("%Y%m%d"))
-                if curr_rel_tab == "upcoming"
-                else None
-            )
+            use_season_walk = (curr_rel_tab == "upcoming" and not s_year and not s_season)
+            if use_season_walk:
+                u_year, u_idx = st.session_state.upcoming_cursor
+                req_year = u_year
+                req_season = _ANILIST_SEASONS[u_idx]
+            else:
+                req_year = s_year
+                req_season = s_season
+
             fetch_size = 50 if (only_w or only_not_w or api_status is not None) else 24
             use_local_target_filter = (
                 (only_w and has_active_filters)
@@ -3451,8 +3481,8 @@ if (
             data = fetch_anime(
                 st.session_state.api_page,
                 api_sort,
-                s_year,
-                s_season,
+                req_year,
+                req_season,
                 s_genres,
                 s_ex_genres,
                 new_search,
@@ -3461,7 +3491,6 @@ if (
                 include_adult=s_adult,
                 per_page=fetch_size,
                 status=api_status,
-                start_date_greater=api_sdg,
             )
 
             if data:
@@ -3500,8 +3529,27 @@ if (
                         st.session_state.all_media.append(item)
                         added_count += 1
 
-                st.session_state.has_next = data["pageInfo"]["hasNextPage"]
-                st.session_state.api_page += 1
+                if use_season_walk:
+                    if data["pageInfo"]["hasNextPage"]:
+                        st.session_state.api_page += 1
+                        st.session_state.has_next = True
+                        st.session_state.upcoming_empty_streak = 0
+                    else:
+                        if len(data["media"]) == 0:
+                            st.session_state.upcoming_empty_streak += 1
+                        else:
+                            st.session_state.upcoming_empty_streak = 0
+                        next_y, next_i = _get_next_anime_season(u_year, u_idx)
+                        st.session_state.upcoming_cursor = (next_y, next_i)
+                        st.session_state.api_page = 1
+                        st.session_state.upcoming_seasons_done += 1
+                        st.session_state.has_next = (
+                            st.session_state.upcoming_seasons_done < 12
+                            and st.session_state.upcoming_empty_streak < 4
+                        )
+                else:
+                    st.session_state.has_next = data["pageInfo"]["hasNextPage"]
+                    st.session_state.api_page += 1
 
                 if added_count == 0 and st.session_state.has_next:
                     continue

@@ -4080,7 +4080,7 @@ st.components.v1.html(
                         triggerClick(entry.target);
                     }
                 }
-            }, { rootMargin: '300px 0px', threshold: 0.01 });
+            }, { rootMargin: '2000px 0px', threshold: 0.01 });
 
             const syncTarget = () => {
                 const btn = findLoadMoreBtn();

@@ -3490,12 +3490,9 @@ def render_anime_card_grid(items, key_prefix, show_rank=False):
                     rank_cls = f" rank-{rank_num}" if rank_num in (1, 2, 3) else ""
                     rank_html = f'<div class="trending-rank-badge{rank_cls}">#{rank_num}</div>'
                 st.markdown(
-                    f"""
-                <div class="anime-poster-wrap">
-                    {rank_html}
-                    <img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />
-                </div>
-                """,
+                    f'<div class="anime-poster-wrap">{rank_html}'
+                    f'<img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />'
+                    f'</div>',
                     unsafe_allow_html=True,
                 )
 

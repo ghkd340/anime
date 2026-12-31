@@ -89,6 +89,9 @@ st.markdown(
         caret-color: transparent !important;
         cursor: pointer !important;
     }
+    [class*="st-key-anime_grid_row_"] {
+        margin-bottom: 24px !important;
+    }
     .badge-slot {
         height: 1.6rem;
         margin-bottom: 6px;
@@ -100,7 +103,8 @@ st.markdown(
         [class*="st-key-anime_grid_row_"] [data-testid="stHorizontalBlock"] {
             display: grid !important;
             grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-            gap: 10px !important;
+            column-gap: 10px !important;
+            row-gap: 24px !important;
         }
         [class*="st-key-anime_grid_row_"] [data-testid="stColumn"] {
             width: 100% !important;
@@ -3654,8 +3658,6 @@ def render_anime_card_grid(items, key_prefix, show_rank=False):
                     btn_modal_label = "🎬 상세 정보 & 기록" if st.session_state.logged_in else "🎬 상세 정보"
                     if st.button(btn_modal_label, key=f"{key_prefix}_{a_id}_{i}_{j}", use_container_width=True):
                         show_anime_modal_dialog(anime)
-
-                st.write("")
 
 
 anime_list = st.session_state.all_media

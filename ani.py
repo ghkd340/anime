@@ -8,6 +8,7 @@ import html
 import io
 import re
 import json
+import math
 import random
 import threading
 import time
@@ -1936,6 +1937,40 @@ def fetch_random_anime(
     return None
 
 
+def _extract_media_year(meta):
+    if not meta:
+        return None
+    y = meta.get("seasonYear")
+    if not y:
+        sd = meta.get("startDate") or {}
+        y = sd.get("year") if isinstance(sd, dict) else None
+    try:
+        yi = int(y)
+        return yi if yi >= 1950 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_era_label(era_start):
+    return f"{era_start}~{era_start + 4}년"
+
+
+def rating_to_taste_weight(rating, count=1):
+    """비선형 평점 가중치: 4점 이상은 점수 상승에 따라 기하급수 가중(+), 3~4점은 미미, 3점 미만은 큰 페널티(-)."""
+    r = float(rating or 0.0)
+    if r >= 4.0:
+        # 4.0 -> +1.5, 4.5 -> +3.0, 5.0 -> +6.0 (+ 정주행 보너스)
+        base = 1.5 * (2.0 ** ((r - 4.0) * 2.0))
+        rewatch_bonus = 0.3 * min(max(int(count) - 1, 0), 3)
+        return base + rewatch_bonus
+    elif r >= 3.0:
+        # 3.0 -> -0.10, 3.5 -> 0.00, 3.9 -> +0.08 (영향 최소화)
+        return (r - 3.5) * 0.2
+    else:
+        # 2.5 -> -2.12, 2.0 -> -3.0, 1.0 -> -6.0, 0.5 -> -8.49
+        return -(1.5 * (2.0 ** (3.0 - r)))
+
+
 def compute_taste_profile(watched_map, meta_map):
     rated_items = []
     for aid, info in (watched_map or {}).items():
@@ -1956,9 +1991,12 @@ def compute_taste_profile(watched_map, meta_map):
     mean_rating = sum(x[1] for x in rated_items) / len(rated_items)
     genre_weights = {}
     studio_weights = {}
+    era_weights = {}
+    pos_year_sum = 0.0
+    pos_weight_sum = 0.0
 
     for _aid, rating, count, meta in rated_items:
-        weight = (rating - mean_rating) + 0.3 * min(count - 1, 3)
+        weight = rating_to_taste_weight(rating, count)
         for g in meta.get("genres") or []:
             genre_weights[g] = genre_weights.get(g, 0.0) + weight
         raw_studios = meta.get("studios") or []
@@ -1969,10 +2007,20 @@ def compute_taste_profile(watched_map, meta_map):
             st_name = st_node.get("name")
             if st_name:
                 studio_weights[st_name] = studio_weights.get(st_name, 0.0) + weight
+        yr = _extract_media_year(meta)
+        if yr is not None:
+            era = (yr // 5) * 5
+            era_weights[era] = era_weights.get(era, 0.0) + weight
+            if weight > 0:
+                pos_year_sum += yr * weight
+                pos_weight_sum += weight
 
-    # 시드 후보 풀: 평점 + 정주행 보너스 상위 20개 (다른 추천 보기 시 여기서 랜덤 조합)
-    rated_items.sort(key=lambda x: (x[1] + 0.25 * min(x[2] - 1, 3), x[2]), reverse=True)
-    seed_pool = rated_items[:20]
+    pref_year = (pos_year_sum / pos_weight_sum) if pos_weight_sum > 0 else None
+
+    # 시드 후보 풀: 비선형 가중치 상위 20개 (4점 이상 작품이 6개 이상이면 4점 이상에서만 선별)
+    rated_items.sort(key=lambda x: (rating_to_taste_weight(x[1], x[2]), x[1], x[2]), reverse=True)
+    high_rated = [x for x in rated_items if x[1] >= 4.0]
+    seed_pool = (high_rated if len(high_rated) >= 6 else [x for x in rated_items if x[1] >= 3.0] or rated_items)[:20]
 
     top_genres = [
         g for g, w in sorted(genre_weights.items(), key=lambda kv: kv[1], reverse=True) if w > 0
@@ -1980,17 +2028,206 @@ def compute_taste_profile(watched_map, meta_map):
     top_studios = [
         s for s, w in sorted(studio_weights.items(), key=lambda kv: kv[1], reverse=True) if w > 0
     ][:5]
+    top_eras = [
+        _format_era_label(e)
+        for e, w in sorted(era_weights.items(), key=lambda kv: kv[1], reverse=True)
+        if w > 0
+    ][:3]
 
     return {
         "mean_rating": round(mean_rating, 2),
         "genre_weights": genre_weights,
         "studio_weights": studio_weights,
+        "era_weights": era_weights,
+        "pref_year": round(pref_year, 1) if pref_year is not None else None,
         "top_genres": top_genres,
         "top_studios": top_studios,
+        "top_eras": top_eras,
         "top_tags": [],
         "seed_pool": seed_pool,
         "seeds": seed_pool[:6],
     }
+
+
+_SERIES_EXCLUDE_RELS = {
+    "PREQUEL",
+    "SEQUEL",
+    "PARENT",
+    "SIDE_STORY",
+    "SPIN_OFF",
+    "SUMMARY",
+    "COMPILATION",
+}
+_TASTE_SERIES_FORMATS = {"TV", "ONA"}
+_PREQUEL_WALK_FORMATS = {"TV", "ONA", "MOVIE", "OVA", "TV_SHORT"}
+
+
+def _has_tracked_relation(media, exclude_set):
+    """시청/보관/하차 목록과 시리즈로 연결된(속편·전편·외전 등) 작품인지 확인."""
+    if not media or not exclude_set:
+        return False
+    edges = (media.get("relations") or {}).get("edges") or []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        if edge.get("relationType") not in _SERIES_EXCLUDE_RELS:
+            continue
+        node = edge.get("node") or {}
+        if node.get("type") != "ANIME" or not node.get("id"):
+            continue
+        try:
+            if int(node["id"]) in exclude_set:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _get_prequel_id(media):
+    """후보 작품에 ANIME 전편(PREQUEL)이 있으면 TV/ONA 우선으로 ID 반환."""
+    edges = (media.get("relations") or {}).get("edges") or []
+    tv_ona_ids = []
+    other_ids = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        if edge.get("relationType") != "PREQUEL":
+            continue
+        node = edge.get("node") or {}
+        if node.get("type") != "ANIME" or not node.get("id"):
+            continue
+        fmt = node.get("format")
+        if fmt not in _PREQUEL_WALK_FORMATS:
+            continue
+        try:
+            nid = int(node["id"])
+        except (TypeError, ValueError):
+            continue
+        if fmt in _TASTE_SERIES_FORMATS:
+            tv_ona_ids.append(nid)
+        else:
+            other_ids.append(nid)
+    if tv_ona_ids:
+        return tv_ona_ids[0]
+    if other_ids:
+        return other_ids[0]
+    return None
+
+
+def _is_valid_taste_candidate(media, exclude_set, include_adult):
+    if not media or not media.get("id"):
+        return False
+    if media.get("status") == "NOT_YET_RELEASED":
+        return False
+    if media.get("format") not in _TASTE_SERIES_FORMATS:
+        return False
+    if not include_adult and media.get("isAdult"):
+        return False
+    ep = media.get("episodes")
+    if ep is not None:
+        try:
+            if int(ep) < 2:
+                return False
+        except (TypeError, ValueError):
+            pass
+    cid = int(media["id"])
+    if cid in exclude_set:
+        return False
+    if _has_tracked_relation(media, exclude_set):
+        return False
+    return True
+
+
+def _resolve_series_roots(scored_candidates, exclude_set, include_adult, media_fields, max_results):
+    """속편이 추천 후보에 올라온 경우 전편(PREQUEL) 체인을 따라가 시리즈 첫 TV/ONA 작품으로 치환하고 중복 제거."""
+    if not scored_candidates:
+        return []
+
+    working = scored_candidates[: max(max_results * 3, 72)]
+    node_cache = {int(m["id"]): m for _sc, m in working if m.get("id")}
+    current_map = {int(m["id"]): int(m["id"]) for _sc, m in working if m.get("id")}
+    blocked = set()
+
+    for _hop in range(4):
+        need_fetch = []
+        for orig_id, cur_id in list(current_map.items()):
+            if orig_id in blocked:
+                continue
+            cur_media = node_cache.get(cur_id)
+            if not cur_media:
+                blocked.add(orig_id)
+                continue
+            if cur_id in exclude_set or _has_tracked_relation(cur_media, exclude_set):
+                blocked.add(orig_id)
+                continue
+            pq_id = _get_prequel_id(cur_media)
+            if pq_id is None:
+                continue
+            if pq_id in exclude_set:
+                blocked.add(orig_id)
+                continue
+            if pq_id not in node_cache:
+                need_fetch.append(pq_id)
+            else:
+                current_map[orig_id] = pq_id
+
+        if need_fetch:
+            unique_fetch = sorted(set(need_fetch))
+            for i in range(0, len(unique_fetch), 25):
+                chunk = unique_fetch[i : i + 25]
+                parts = [
+                    f"p{idx}: Media(id: {mid}, type: ANIME) {{ {media_fields} }}"
+                    for idx, mid in enumerate(chunk)
+                ]
+                q = "query {" + "\n".join(parts) + "}"
+                data, _err = safe_anilist_request(q, {})
+                if data:
+                    for idx, mid in enumerate(chunk):
+                        blk = data.get(f"p{idx}")
+                        if blk and blk.get("id"):
+                            node_cache[mid] = blk
+            for orig_id, cur_id in list(current_map.items()):
+                if orig_id in blocked:
+                    continue
+                cur_media = node_cache.get(cur_id)
+                if not cur_media:
+                    blocked.add(orig_id)
+                    continue
+                pq_id = _get_prequel_id(cur_media)
+                if pq_id is not None:
+                    if pq_id in exclude_set or pq_id not in node_cache:
+                        blocked.add(orig_id)
+                    else:
+                        current_map[orig_id] = pq_id
+        else:
+            if all(
+                orig_id in blocked or _get_prequel_id(node_cache.get(cur_id)) is None
+                for orig_id, cur_id in current_map.items()
+            ):
+                break
+
+    best_by_root = {}
+    for score, orig_m in working:
+        orig_id = int(orig_m["id"])
+        if orig_id in blocked:
+            continue
+        root_id = current_map.get(orig_id, orig_id)
+        root_m = node_cache.get(root_id)
+        if not root_m:
+            continue
+        if not _is_valid_taste_candidate(root_m, exclude_set, include_adult):
+            continue
+        pq_id = _get_prequel_id(root_m)
+        if pq_id is not None:
+            pq_m = node_cache.get(pq_id)
+            if pq_m and pq_m.get("format") in _TASTE_SERIES_FORMATS:
+                continue
+        prev = best_by_root.get(root_id)
+        if prev is None or score > prev[0]:
+            best_by_root[root_id] = (score, root_m)
+
+    resolved = sorted(best_by_root.values(), key=lambda x: x[0], reverse=True)
+    return [m for _sc, m in resolved]
 
 
 def fetch_taste_recommendations(
@@ -2027,11 +2264,12 @@ def fetch_taste_recommendations(
     tag_weights = {}
 
     # 1) 협업 기반 + 시드 세부 태그 수집 (단일 GraphQL alias 배치 쿼리)
-    #    미방영(NOT_YET_RELEASED) 작품은 status 필드로 제외
+    #    TV/ONA 중심, 미방영 제외, 시청/보관/하차 시리즈 연계 제외
     media_fields = """
-    id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format genres isAdult status
+    id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format episodes genres isAdult status
     studios(isMain: true) { nodes { id name } }
     tags { name rank isMediaSpoiler isGeneralSpoiler }
+    relations { edges { relationType node { id type format status } } }
     """
     alias_parts = []
     for idx, (seed_id, _r, _c, _m) in enumerate(selected_seeds):
@@ -2052,12 +2290,11 @@ def fetch_taste_recommendations(
         )
     rec_query = "query {" + "\n".join(alias_parts) + "}"
     rec_data, _err = safe_anilist_request(rec_query, {})
-    mean_r = profile["mean_rating"]
 
     if rec_data:
         for idx, (_seed_id, seed_rating, seed_cnt, _seed_meta) in enumerate(selected_seeds):
             block = rec_data.get(f"m{idx}") or {}
-            seed_w = max(0.2, (seed_rating - mean_r) + 0.3 * min(seed_cnt - 1, 3) + 0.5)
+            seed_w = max(0.1, rating_to_taste_weight(seed_rating, seed_cnt))
 
             # 시드 작품의 비스포일러·고순위 세부 태그 가중치 누적
             for tg in block.get("tags") or []:
@@ -2071,19 +2308,11 @@ def fetch_taste_recommendations(
             nodes = (block.get("recommendations") or {}).get("nodes") or []
             for node in nodes:
                 m = (node or {}).get("mediaRecommendation")
-                if not m or not m.get("id"):
-                    continue
-                if m.get("status") == "NOT_YET_RELEASED":
+                if not _is_valid_taste_candidate(m, exclude_set, include_adult):
                     continue
                 cid = int(m["id"])
-                if cid in exclude_set:
-                    continue
-                if not include_adult and m.get("isAdult"):
-                    continue
-                if m.get("format") == "MUSIC":
-                    continue
                 rec_rating = float(node.get("rating") or 0)
-                bonus = (seed_rating * 0.5) + min(max(rec_rating, 0.0), 100.0) * 0.03
+                bonus = (seed_w * 0.5) + min(max(rec_rating, 0.0), 100.0) * 0.03
                 collab_scores[cid] = collab_scores.get(cid, 0.0) + bonus
                 if cid not in candidates:
                     candidates[cid] = m
@@ -2093,14 +2322,14 @@ def fetch_taste_recommendations(
     ][:6]
     profile["top_tags"] = top_tags
 
-    # 2) 콘텐츠 기반 보강: 선호 상위 장르 고평점 작품 (미방영 제외)
+    # 2) 콘텐츠 기반 보강: 선호 상위 장르 고평점 TV/ONA 시리즈 (미방영·연계작 제외)
     fresh_count = sum(1 for cid in candidates if cid not in skip_set)
-    if fresh_count < max_results and profile["top_genres"]:
+    if fresh_count < max_results * 2 and profile["top_genres"]:
         g_page = random.randint(1, 3) if shuffle_seeds else 1
         g_query = f"""
         query ($p: Int, $g: [String]) {{
           Page(page: $p, perPage: 50) {{
-            media(type: ANIME, format_not: MUSIC, sort: SCORE_DESC, genre_in: $g, status_not: NOT_YET_RELEASED{"" if include_adult else ", isAdult: false"}) {{
+            media(type: ANIME, format_in: [TV, ONA], sort: SCORE_DESC, genre_in: $g, status_not: NOT_YET_RELEASED{"" if include_adult else ", isAdult: false"}) {{
               {media_fields}
             }}
           }}
@@ -2108,22 +2337,25 @@ def fetch_taste_recommendations(
         """
         g_data, _gerr = safe_anilist_request(g_query, {"p": g_page, "g": profile["top_genres"][:2]})
         for m in ((g_data or {}).get("Page") or {}).get("media") or []:
-            if m.get("status") == "NOT_YET_RELEASED":
+            if not _is_valid_taste_candidate(m, exclude_set, include_adult):
                 continue
             cid = int(m["id"])
-            if cid not in exclude_set and cid not in candidates:
+            if cid not in candidates:
                 candidates[cid] = m
 
-    # 3) 종합 점수 계산 (협업 추천 + 장르 + 제작사 + AniList 세부 태그 + 커뮤니티 평점)
+    # 3) 종합 점수 계산 (협업 추천 + 장르 + 제작사 + 세부 태그 + 방영 연도/연대 + 커뮤니티 평점)
     gw = profile["genre_weights"]
     sw = profile["studio_weights"]
+    ew = profile.get("era_weights") or {}
+    pref_year = profile.get("pref_year")
     max_gw = max((abs(v) for v in gw.values()), default=1.0) or 1.0
     max_sw = max((abs(v) for v in sw.values()), default=1.0) or 1.0
+    max_ew = max((abs(v) for v in ew.values()), default=1.0) or 1.0
     max_tw = max((abs(v) for v in tag_weights.values()), default=1.0) or 1.0
 
     scored = []
     for cid, m in candidates.items():
-        if m.get("status") == "NOT_YET_RELEASED":
+        if not _is_valid_taste_candidate(m, exclude_set, include_adult):
             continue
         g_score = sum(gw.get(g, 0.0) / max_gw for g in (m.get("genres") or []))
         st_names = [s.get("name") for s in ((m.get("studios") or {}).get("nodes") or []) if s.get("name")]
@@ -2136,16 +2368,30 @@ def fetch_taste_recommendations(
             t_rank = int(tg.get("rank") or 0)
             if t_name in tag_weights and t_rank >= 50:
                 t_score += 1.2 * (tag_weights[t_name] / max_tw) * (t_rank / 100.0)
+        y_score = 0.0
+        cand_yr = _extract_media_year(m)
+        if cand_yr is not None:
+            era = (cand_yr // 5) * 5
+            y_score += 0.8 * (ew.get(era, 0.0) / max_ew)
+            if pref_year is not None:
+                dist = abs(cand_yr - pref_year)
+                prox = math.exp(-0.5 * ((dist / 4.5) ** 2))
+                y_score += 0.6 * (prox - 0.5)
         avg_s = float(m.get("averageScore") or 70)
         q_score = (avg_s - 70.0) * 0.05
         # 다른 추천 보기 시 이미 노출된 작품은 뒤로 배치해 신선한 작품 우선 노출
         seen_penalty = -5.0 if (skip_set and cid in skip_set) else 0.0
-        total_score = collab_scores.get(cid, 0.0) + g_score + s_score + t_score + q_score + seen_penalty
+        total_score = collab_scores.get(cid, 0.0) + g_score + s_score + t_score + y_score + q_score + seen_penalty
         scored.append((total_score, m))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    return profile, [m for _sc, m in scored[:max_results]]
-
+    # 4) 속편/파생작을 시리즈 첫 TV/ONA 작품으로 치환 + 중복 제거
+    resolved = _resolve_series_roots(scored, exclude_set, include_adult, media_fields, max_results)
+    if skip_set:
+        fresh = [m for m in resolved if int(m["id"]) not in skip_set]
+        seen = [m for m in resolved if int(m["id"]) in skip_set]
+        resolved = fresh + seen
+    return profile, resolved[:max_results]
 
 def save_watched_entry(a_id, u_score, u_comment, u_count, status, watch_history=None):
     now_dt = datetime.now()
@@ -4288,6 +4534,7 @@ if st.session_state.is_taste_mode:
     t_prof = st.session_state.taste_profile or {}
     t_genres = t_prof.get("top_genres") or []
     t_studios = t_prof.get("top_studios") or []
+    t_eras = t_prof.get("top_eras") or []
     t_tags = t_prof.get("top_tags") or []
     t_seeds = t_prof.get("seeds") or []
     parts = []
@@ -4295,6 +4542,8 @@ if st.session_state.is_taste_mode:
         parts.append(f"**선호 장르**: {', '.join(t_genres[:3])}")
     if t_studios:
         parts.append(f"**선호 제작사**: {', '.join(t_studios[:3])}")
+    if t_eras:
+        parts.append(f"**선호 연대**: {', '.join(t_eras[:2])}")
     if t_tags:
         parts.append(f"**세부 태그**: {', '.join(t_tags[:4])}")
     if t_seeds:

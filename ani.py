@@ -102,7 +102,7 @@ st.markdown(
         [class*="st-key-anime_grid_row_"] > [data-testid="stVerticalBlock"] > [data-testid="stHorizontalBlock"],
         [class*="st-key-anime_grid_row_"] [data-testid="stHorizontalBlock"] {
             display: grid !important;
-            grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+            grid-template-columns: repeat(1, minmax(0, 1fr)) !important;
             column-gap: 10px !important;
             row-gap: 24px !important;
         }
@@ -110,36 +110,6 @@ st.markdown(
             width: 100% !important;
             min-width: 0 !important;
             flex: none !important;
-        }
-        [class*="st-key-anime_grid_row_"] .anime-poster-wrap {
-            height: 240px !important;
-            border-radius: 8px !important;
-            margin-bottom: 6px !important;
-        }
-        [class*="st-key-anime_grid_row_"] .anime-title-box {
-            margin-top: 8px !important;
-            height: 2.8rem !important;
-            line-height: 1.4rem !important;
-            font-size: 0.92rem !important;
-        }
-        [class*="st-key-anime_grid_row_"] .anime-info-box {
-            font-size: 0.78rem !important;
-        }
-        [class*="st-key-anime_grid_row_"] .score-box {
-            font-size: 0.85rem !important;
-            margin-bottom: 6px !important;
-        }
-        [class*="st-key-anime_grid_row_"] .user-comment-box,
-        [class*="st-key-anime_grid_row_"] .empty-comment-box {
-            height: 52px !important;
-            font-size: 0.78rem !important;
-            padding: 5px !important;
-        }
-        [class*="st-key-anime_grid_row_"] .wish-badge,
-        [class*="st-key-anime_grid_row_"] .watched-badge,
-        [class*="st-key-anime_grid_row_"] .dropped-badge {
-            font-size: 0.72rem !important;
-            padding: 0 5px !important;
         }
         /* 보관 배지 + -/+ 버튼 줄은 기존 가로 flex 배치 유지 */
         [class*="st-key-anime_grid_row_"] [class*="st-key-wish_row_"] [data-testid="stHorizontalBlock"] {
@@ -871,6 +841,8 @@ def sync_user_data_to_session(user_email):
             }
         if "show_comments" in prefs and isinstance(prefs["show_comments"], bool):
             st.session_state.show_comments = prefs["show_comments"]
+        if "mobile_cols" in prefs and prefs["mobile_cols"] in (1, 2):
+            st.session_state.mobile_cols = int(prefs["mobile_cols"])
 
 
 def update_db(anime_id, action="add", rating=5.0, comment="", count=1, status="watched", at_dt=None) -> bool:
@@ -1602,6 +1574,53 @@ if "custom_platforms" not in st.session_state:
     st.session_state.custom_platforms = {}
 if "show_comments" not in st.session_state:
     st.session_state.show_comments = True
+if "mobile_cols" not in st.session_state:
+    st.session_state.mobile_cols = 2
+
+if st.session_state.mobile_cols == 2:
+    st.markdown(
+        """
+        <style>
+        @media (max-width: 640px) {
+            [class*="st-key-anime_grid_row_"] > [data-testid="stVerticalBlock"] > [data-testid="stHorizontalBlock"],
+            [class*="st-key-anime_grid_row_"] [data-testid="stHorizontalBlock"] {
+                grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+            }
+            [class*="st-key-anime_grid_row_"] .anime-poster-wrap {
+                height: 240px !important;
+                border-radius: 8px !important;
+                margin-bottom: 6px !important;
+            }
+            [class*="st-key-anime_grid_row_"] .anime-title-box {
+                margin-top: 8px !important;
+                height: 2.8rem !important;
+                line-height: 1.4rem !important;
+                font-size: 0.92rem !important;
+            }
+            [class*="st-key-anime_grid_row_"] .anime-info-box {
+                font-size: 0.78rem !important;
+            }
+            [class*="st-key-anime_grid_row_"] .score-box {
+                font-size: 0.85rem !important;
+                margin-bottom: 6px !important;
+            }
+            [class*="st-key-anime_grid_row_"] .user-comment-box,
+            [class*="st-key-anime_grid_row_"] .empty-comment-box {
+                height: 52px !important;
+                font-size: 0.78rem !important;
+                padding: 5px !important;
+            }
+            [class*="st-key-anime_grid_row_"] .wish-badge,
+            [class*="st-key-anime_grid_row_"] .watched-badge,
+            [class*="st-key-anime_grid_row_"] .dropped-badge {
+                font-size: 0.72rem !important;
+                padding: 0 5px !important;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 if "pending_title_search" not in st.session_state:
     st.session_state.pending_title_search = None
 if "pending_filter_updates" not in st.session_state:
@@ -2481,21 +2500,28 @@ with st.sidebar:
             )
         with col_opt:
             with st.popover("⚙️", help="설정"):
-                st.markdown("**⏱️ 시청 시간 단위**")
-                t_unit = st.selectbox(
-                    "시간 단위",
-                    ["일", "시간", "분", "초"],
-                    index=["일", "시간", "분", "초"].index(st.session_state.time_unit),
-                    key="time_unit_selector",
-                    label_visibility="collapsed",
-                )
-                if t_unit != st.session_state.time_unit:
-                    st.session_state.time_unit = t_unit
-                    update_user_setting("time_unit", t_unit)
+                st.markdown("##### ⚙️ 환경 설정")
 
-                st.divider()
+                st.caption("📱 화면 표시")
+                with st.container(key="mobile_2col_opt_grid"):
+                    opt_c1, opt_c2 = st.columns([1.15, 1], vertical_alignment="center")
+                    with opt_c1:
+                        st.markdown('<div style="font-size:0.88rem;">모바일 열 수</div>', unsafe_allow_html=True)
+                    with opt_c2:
+                        m_cols_label = st.radio(
+                            "모바일 열 수",
+                            ["1열", "2열"],
+                            index=0 if st.session_state.mobile_cols == 1 else 1,
+                            horizontal=True,
+                            key="mobile_cols_radio",
+                            label_visibility="collapsed",
+                        )
+                        new_m_cols = 1 if m_cols_label == "1열" else 2
+                        if new_m_cols != st.session_state.mobile_cols:
+                            st.session_state.mobile_cols = new_m_cols
+                            update_user_setting("mobile_cols", new_m_cols)
+                            st.rerun()
 
-                st.markdown("**💬 카드 표시 설정**")
                 show_comm = st.toggle(
                     "내 후기 표시",
                     value=st.session_state.show_comments,
@@ -2508,13 +2534,33 @@ with st.sidebar:
 
                 st.divider()
 
-                st.markdown("**📺 시청 플랫폼 설정**")
+                st.caption("⏱️ 통계 표시")
+                with st.container(key="mobile_2col_opt_time"):
+                    tu_c1, tu_c2 = st.columns([1.15, 1], vertical_alignment="center")
+                    with tu_c1:
+                        st.markdown('<div style="font-size:0.88rem;">시청 시간 단위</div>', unsafe_allow_html=True)
+                    with tu_c2:
+                        t_unit = st.selectbox(
+                            "시간 단위",
+                            ["일", "시간", "분", "초"],
+                            index=["일", "시간", "분", "초"].index(st.session_state.time_unit),
+                            key="time_unit_selector",
+                            label_visibility="collapsed",
+                        )
+                        if t_unit != st.session_state.time_unit:
+                            st.session_state.time_unit = t_unit
+                            update_user_setting("time_unit", t_unit)
+
+                st.divider()
+
+                st.caption("📺 시청 플랫폼")
                 all_plat_map = dict(DEFAULT_PLATFORMS, **st.session_state.custom_platforms)
                 chosen_plats = st.multiselect(
                     "표시할 플랫폼 선택",
                     options=list(all_plat_map.keys()),
                     default=[p for p in st.session_state.selected_platforms if p in all_plat_map],
                     key="platform_multiselect",
+                    label_visibility="collapsed",
                 )
                 if chosen_plats != st.session_state.selected_platforms:
                     st.session_state.selected_platforms = chosen_plats

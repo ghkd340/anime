@@ -1,4 +1,3 @@
-```python
 import base64
 import concurrent.futures
 from datetime import datetime, timedelta

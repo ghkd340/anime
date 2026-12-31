@@ -2860,6 +2860,10 @@ def apply_pending_updates_before_widgets():
         st.session_state.has_next = True
         st.session_state.is_random_mode = False
         st.session_state.random_media = None
+        st.session_state.is_taste_mode = False
+        st.session_state.taste_media = []
+        st.session_state.taste_profile = None
+        st.session_state.taste_seen_ids = set()
 
     pending = st.session_state.pending_filter_updates
     if pending:
@@ -3743,14 +3747,22 @@ with st.sidebar:
                     st.session_state.watched_list or {},
                     include_adult=s_adult,
                     max_results=24,
+                    shuffle_seeds=True,
+                    skip_ids=st.session_state.taste_seen_ids,
                 )
             if t_profile and t_items:
                 st.session_state.taste_profile = t_profile
                 st.session_state.taste_media = t_items
-                st.session_state.taste_seen_ids = {int(m["id"]) for m in t_items if m.get("id")}
+                new_ids = {int(m["id"]) for m in t_items if m.get("id")}
+                if len(st.session_state.taste_seen_ids) > 120:
+                    st.session_state.taste_seen_ids = new_ids
+                else:
+                    st.session_state.taste_seen_ids = set(st.session_state.taste_seen_ids) | new_ids
                 st.session_state.is_taste_mode = True
                 st.session_state.is_random_mode = False
                 st.session_state.release_tab = "all"
+                st.session_state.pending_scroll_top = True
+                st.session_state.scroll_top_nonce += 1
                 st.rerun()
             else:
                 st.warning("추천에 필요한 시청 기록(평점 등록 3작품 이상)이 부족하거나 결과가 없습니다.")
@@ -4531,32 +4543,6 @@ st.divider()
 
 # --- 내 취향 맞춤 추천 렌더링 ---
 if st.session_state.is_taste_mode:
-    t_prof = st.session_state.taste_profile or {}
-    t_genres = t_prof.get("top_genres") or []
-    t_studios = t_prof.get("top_studios") or []
-    t_eras = t_prof.get("top_eras") or []
-    t_tags = t_prof.get("top_tags") or []
-    t_seeds = t_prof.get("seeds") or []
-    parts = []
-    if t_genres:
-        parts.append(f"**선호 장르**: {', '.join(t_genres[:3])}")
-    if t_studios:
-        parts.append(f"**선호 제작사**: {', '.join(t_studios[:3])}")
-    if t_eras:
-        parts.append(f"**선호 연대**: {', '.join(t_eras[:2])}")
-    if t_tags:
-        parts.append(f"**세부 태그**: {', '.join(t_tags[:4])}")
-    if t_seeds:
-        seed_names = [
-            ((m.get("title") or {}).get("native") or (m.get("title") or {}).get("romaji") or "")
-            for _id, _r, _c, m in t_seeds[:3]
-        ]
-        seed_names = [n for n in seed_names if n]
-        if seed_names:
-            parts.append(f"**기준 작품**: {', '.join(seed_names)}")
-    if parts:
-        st.caption(" · ".join(parts))
-
     if not st.session_state.taste_media:
         st.info("추천할 작품이 없습니다.")
     else:
@@ -4564,25 +4550,29 @@ if st.session_state.is_taste_mode:
 
     st.divider()
     if st.button("🔄 다른 추천 보기", use_container_width=True, key="btn_taste_more"):
-        with st.spinner("다른 기준 작품으로 취향 추천 다시 뽑는 중..."):
+        with st.spinner("다른 추천 작품 불러오는 중..."):
+            existing_ids = {int(m["id"]) for m in (st.session_state.taste_media or []) if m.get("id")}
+            skip_all = set(st.session_state.taste_seen_ids or set()) | existing_ids
             t_profile, t_items = fetch_taste_recommendations(
                 st.session_state.watched_list or {},
                 include_adult=s_adult,
                 max_results=24,
                 shuffle_seeds=True,
-                skip_ids=st.session_state.taste_seen_ids,
+                skip_ids=skip_all,
             )
         if t_profile and t_items:
-            st.session_state.taste_profile = t_profile
-            st.session_state.taste_media = t_items
-            new_ids = {int(m["id"]) for m in t_items if m.get("id")}
-            if len(st.session_state.taste_seen_ids) > 120:
-                st.session_state.taste_seen_ids = new_ids
+            appended = [m for m in t_items if m.get("id") and int(m["id"]) not in existing_ids]
+            if appended:
+                st.session_state.taste_profile = t_profile
+                st.session_state.taste_media = list(st.session_state.taste_media or []) + appended
+                new_ids = {int(m["id"]) for m in appended if m.get("id")}
+                if len(st.session_state.taste_seen_ids) > 120:
+                    st.session_state.taste_seen_ids = existing_ids | new_ids
+                else:
+                    st.session_state.taste_seen_ids = skip_all | new_ids
+                st.rerun()
             else:
-                st.session_state.taste_seen_ids = set(st.session_state.taste_seen_ids) | new_ids
-            st.session_state.pending_scroll_top = True
-            st.session_state.scroll_top_nonce += 1
-            st.rerun()
+                st.warning("더 이상 새로운 추천 작품을 찾지 못했습니다.")
         else:
             st.warning("새로운 추천 작품을 찾지 못했습니다.")
 

@@ -1588,10 +1588,11 @@ if "all_media" not in st.session_state:
     st.session_state.all_media = []
 if "random_media" not in st.session_state:
     st.session_state.random_media = None
+_initial_url_tab = st.query_params.get("tab", "all")
 if "is_random_mode" not in st.session_state:
-    st.session_state.is_random_mode = False
+    st.session_state.is_random_mode = (_initial_url_tab == "random")
 if "is_taste_mode" not in st.session_state:
-    st.session_state.is_taste_mode = False
+    st.session_state.is_taste_mode = (_initial_url_tab == "taste")
 if "taste_profile" not in st.session_state:
     st.session_state.taste_profile = None
 if "taste_media" not in st.session_state:
@@ -2834,22 +2835,49 @@ def apply_pending_updates_before_widgets():
         if sort_val != "트렌딩순":
             st.query_params["sort"] = sort_val
 
+        tab_val = snap.get("tab", "all")
+        mode_val = snap.get("mode", "normal")
+        if mode_val == "taste":
+            st.session_state.is_taste_mode = True
+            st.session_state.is_random_mode = False
+            st.session_state.release_tab = "all"
+            st.query_params["tab"] = "taste"
+        elif mode_val == "random":
+            st.session_state.is_random_mode = True
+            st.session_state.is_taste_mode = False
+            st.session_state.release_tab = "all"
+            st.query_params["tab"] = "random"
+        else:
+            st.session_state.is_random_mode = False
+            st.session_state.is_taste_mode = False
+            if tab_val in ("upcoming", "announced"):
+                st.session_state.release_tab = tab_val
+                st.query_params["tab"] = tab_val
+            else:
+                st.session_state.release_tab = "all"
+
         st.session_state.all_media = []
         st.session_state.page = 1
         st.session_state.api_page = 1
         st.session_state.has_next = True
-        st.session_state.is_random_mode = False
-        st.session_state.is_taste_mode = False
         st.session_state.random_media = None
-        st.session_state.release_tab = "all" 
+        st.session_state.upcoming_cursor = _get_initial_upcoming_cursor()
+        st.session_state.upcoming_seasons_done = 0
+        st.session_state.upcoming_empty_streak = 0
+        st.session_state.pending_scroll_top = True
+        st.session_state.scroll_top_nonce += 1
+        st.session_state.last_filters = None
         return
 
     if st.session_state.pending_title_search is not None:
         picked_title = st.session_state.pending_title_search
         st.session_state.pending_title_search = None
-        for p in ["va", "char", "studio"]:
+        for p in ["va", "char", "studio", "tab"]:
             if p in st.query_params:
                 del st.query_params[p]
+        st.session_state.release_tab = "all"
+        st.session_state.pending_scroll_top = True
+        st.session_state.scroll_top_nonce += 1
         st.query_params["q"] = picked_title
         st.session_state.search_type_select = "제목"
         st.session_state.unified_search_input = picked_title
@@ -2864,6 +2892,8 @@ def apply_pending_updates_before_widgets():
         st.session_state.taste_media = []
         st.session_state.taste_profile = None
         st.session_state.taste_seen_ids = set()
+        st.session_state.pending_scroll_top = True
+        st.session_state.scroll_top_nonce += 1
 
     pending = st.session_state.pending_filter_updates
     if pending:
@@ -3698,6 +3728,8 @@ with st.sidebar:
                 st.session_state.page = 1
                 st.session_state.api_page = 1
                 st.session_state.has_next = True
+                st.session_state.pending_scroll_top = True
+                st.session_state.scroll_top_nonce += 1
                 queue_filter_update(
                     unified_search_input="",
                     search_type_select="제목",
@@ -3722,6 +3754,8 @@ with st.sidebar:
                 st.session_state.page = 1
                 st.session_state.api_page = 1
                 st.session_state.has_next = True
+                st.session_state.pending_scroll_top = True
+                st.session_state.scroll_top_nonce += 1
                 queue_filter_update(
                     unified_search_input="",
                     search_type_select="제목",
@@ -3761,6 +3795,7 @@ with st.sidebar:
                 st.session_state.is_taste_mode = True
                 st.session_state.is_random_mode = False
                 st.session_state.release_tab = "all"
+                st.query_params["tab"] = "taste"
                 st.session_state.pending_scroll_top = True
                 st.session_state.scroll_top_nonce += 1
                 st.rerun()
@@ -3802,7 +3837,11 @@ with st.sidebar:
                 st.session_state.all_media = random_data["media"]
                 st.session_state.is_taste_mode = False
                 st.session_state.is_random_mode = True
+                st.session_state.release_tab = "all"
                 st.session_state.random_media = None
+                st.query_params["tab"] = "random"
+                st.session_state.pending_scroll_top = True
+                st.session_state.scroll_top_nonce += 1
                 st.rerun()
             else:
                 st.warning("조건에 맞는 작품이 없습니다.")
@@ -3846,6 +3885,12 @@ _curr_nav_snapshot = {
     "watch": s_watch,
     "adult": bool(s_adult),
     "sort": st.session_state.sort_by,
+    "tab": st.session_state.release_tab,
+    "mode": (
+        "taste"
+        if st.session_state.is_taste_mode
+        else ("random" if st.session_state.is_random_mode else "normal")
+    ),
 }
 _nh = st.session_state.nav_history
 _ni = st.session_state.nav_index
@@ -3861,7 +3906,8 @@ elif 0 <= _ni < len(_nh) and _nh[_ni] != _curr_nav_snapshot:
     st.session_state.nav_index = len(_nh) - 1
 
 if st.session_state.last_filters != current_filters:
-    if st.session_state.last_filters is not None and st.session_state.last_filters != {}:
+    _is_filter_change = st.session_state.last_filters is not None and st.session_state.last_filters != {}
+    if _is_filter_change:
         st.session_state.pending_scroll_top = True
         st.session_state.scroll_top_nonce += 1
     st.session_state.all_media = []
@@ -3872,9 +3918,58 @@ if st.session_state.last_filters != current_filters:
     st.session_state.upcoming_empty_streak = 0
     st.session_state.last_filters = current_filters
     st.session_state.has_next = True
-    st.session_state.is_random_mode = False
-    st.session_state.is_taste_mode = False
-    st.session_state.random_media = None
+    if _is_filter_change:
+        st.session_state.is_random_mode = False
+        st.session_state.is_taste_mode = False
+        st.session_state.random_media = None
+        if st.query_params.get("tab") in ("taste", "random"):
+            del st.query_params["tab"]
+
+# F5 새로고침 또는 이전/다음 복원 시 취향·랜덤 모드 자동 데이터 로드
+if st.session_state.is_taste_mode and not st.session_state.taste_media:
+    if st.session_state.logged_in:
+        with st.spinner("내 취향 분석 및 작품 추천 중..."):
+            _tp, _ti = fetch_taste_recommendations(
+                st.session_state.watched_list or {},
+                include_adult=s_adult,
+                max_results=24,
+                shuffle_seeds=True,
+                skip_ids=st.session_state.taste_seen_ids,
+            )
+        if _tp and _ti:
+            st.session_state.taste_profile = _tp
+            st.session_state.taste_media = _ti
+            st.session_state.taste_seen_ids = set(st.session_state.taste_seen_ids or set()) | {
+                int(m["id"]) for m in _ti if m.get("id")
+            }
+    else:
+        st.session_state.is_taste_mode = False
+        if st.query_params.get("tab") == "taste":
+            del st.query_params["tab"]
+
+if st.session_state.is_random_mode and not st.session_state.all_media:
+    with st.spinner("랜덤 작품 찾는 중..."):
+        _target_ids = None
+        _exclude_ids = None
+        _exclude_id_set = None
+        _cw = st.session_state.watched_list or {}
+        if only_w:
+            _t = [aid for aid, info in _cw.items() if info.get("status", "watched") == "watched"]
+            _target_ids = _t[:500] if _t else [0]
+        elif only_wish:
+            _t = [aid for aid, info in _cw.items() if info.get("status") == "wish"]
+            _target_ids = _t[:500] if _t else [0]
+        elif only_not_w:
+            _exclude_id_set = set(_cw.keys())
+            _exclude_ids = list(_exclude_id_set)[:500] if _exclude_id_set else None
+        _rd = fetch_random_anime(
+            s_year, s_season, s_genres, s_ex_genres,
+            new_search if new_search else None,
+            ids=_target_ids, exclude_ids=_exclude_ids,
+            include_adult=s_adult, exclude_id_set=_exclude_id_set,
+        )
+        if _rd:
+            st.session_state.all_media = _rd["media"]
 
 # 데이터 로드 (일반 애니 목록 조회 시)
 if (
@@ -4978,7 +5073,7 @@ st.components.v1.html(
                 for (const b of buttons) {
                     if (b.disabled) continue;
                     const txt = (b.textContent || '').trim();
-                    if (txt === '작품 더 보기' || txt === '🎲 랜덤 작품 더 보기') {
+                    if (txt === '작품 더 보기' || txt === '🎲 랜덤 작품 더 보기' || txt === '🔄 다른 추천 보기') {
                         return b;
                     }
                 }

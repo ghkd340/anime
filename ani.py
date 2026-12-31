@@ -4026,4 +4026,3 @@ st.components.v1.html(
 """,
     height=0,
 )
-```

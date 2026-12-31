@@ -1546,6 +1546,9 @@ if "random_media" not in st.session_state:
     st.session_state.random_media = None
 if "is_random_mode" not in st.session_state:
     st.session_state.is_random_mode = False
+if "release_tab" not in st.session_state:
+    _url_tab = st.query_params.get("tab", "all")
+    st.session_state.release_tab = _url_tab if _url_tab in ("upcoming", "announced") else "all"
 if "pending_scroll_top" not in st.session_state:
     st.session_state.pending_scroll_top = False
 if "scroll_top_nonce" not in st.session_state:
@@ -1742,6 +1745,7 @@ def fetch_anime(
     include_adult=False,
     per_page=24,
     show_error=True,
+    status=None,
 ):
     if page * per_page > 4800:
         return None
@@ -1769,14 +1773,16 @@ def fetch_anime(
         base_vars["ids"] = ids
     if exclude_ids is not None:
         base_vars["ex_ids"] = exclude_ids
+    if status is not None:
+        base_vars["status"] = status
 
     # include_adult=True일 때는 isAdult 인자를 생략해 단일 페이지네이션으로 일반+성인물을 정확히 조회
     adult_clause = "" if include_adult else ", isAdult: false"
     query = f"""
-    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int]) {{
+    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int], $status: MediaStatus) {{
       Page(page: $p, perPage: {per_page}) {{
         pageInfo {{ lastPage hasNextPage }}
-        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg{adult_clause}) {{
+        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg, status: $status{adult_clause}) {{
           {media_fields}
         }}
       }}
@@ -2168,7 +2174,7 @@ def apply_pending_updates_before_widgets():
         snap = st.session_state.pending_nav_snapshot
         st.session_state.pending_nav_snapshot = None
 
-        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch", "adult", "sort"]:
+        for key in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "watch", "adult", "sort", "tab"]:
             if key in st.query_params:
                 del st.query_params[key]
 
@@ -2232,6 +2238,7 @@ def apply_pending_updates_before_widgets():
         st.session_state.has_next = True
         st.session_state.is_random_mode = False
         st.session_state.random_media = None
+        st.session_state.release_tab = "all" 
         return
 
     if st.session_state.pending_title_search is not None:
@@ -3041,6 +3048,9 @@ with st.sidebar:
         st.session_state.page = 1
         st.session_state.api_page = 1
         st.session_state.has_next = True
+        st.session_state.release_tab = "all"
+        if "tab" in st.query_params:
+            del st.query_params["tab"]
         queue_filter_update(
             unified_search_input="",
             search_type_select="제목",
@@ -3049,6 +3059,55 @@ with st.sidebar:
             genre_filter=[],
             ex_genre_filter=[],
         )
+
+    with st.container(key="mobile_2col_release_tabs"):
+        rt_c1, rt_c2 = st.columns(2)
+        with rt_c1:
+            if st.button("🗓️ 미방영", use_container_width=True, key="btn_tab_upcoming"):
+                for _k in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "sort"]:
+                    if _k in st.query_params:
+                        del st.query_params[_k]
+                st.query_params["tab"] = "upcoming"
+                st.session_state.release_tab = "upcoming"
+                st.session_state.sort_by = "인기도순"
+                st.session_state.sort_selector = "인기도순"
+                st.session_state.is_random_mode = False
+                st.session_state.random_media = None
+                st.session_state.all_media = []
+                st.session_state.page = 1
+                st.session_state.api_page = 1
+                st.session_state.has_next = True
+                queue_filter_update(
+                    unified_search_input="",
+                    search_type_select="제목",
+                    year_filter="전체",
+                    season_filter="전체",
+                    genre_filter=[],
+                    ex_genre_filter=[],
+                )
+        with rt_c2:
+            if st.button("📢 제작 결정", use_container_width=True, key="btn_tab_announced"):
+                for _k in ["q", "va", "char", "studio", "year", "season", "genres", "ex_genres", "sort"]:
+                    if _k in st.query_params:
+                        del st.query_params[_k]
+                st.query_params["tab"] = "announced"
+                st.session_state.release_tab = "announced"
+                st.session_state.sort_by = "인기도순"
+                st.session_state.sort_selector = "인기도순"
+                st.session_state.is_random_mode = False
+                st.session_state.random_media = None
+                st.session_state.all_media = []
+                st.session_state.page = 1
+                st.session_state.api_page = 1
+                st.session_state.has_next = True
+                queue_filter_update(
+                    unified_search_input="",
+                    search_type_select="제목",
+                    year_filter="전체",
+                    season_filter="전체",
+                    genre_filter=[],
+                    ex_genre_filter=[],
+                )
 
     if st.button("🎲 랜덤 추천 받기", use_container_width=True, type="primary"):
         with st.spinner("랜덤 작품 찾는 중..."):
@@ -3089,10 +3148,16 @@ with st.sidebar:
             else:
                 st.warning("조건에 맞는 작품이 없습니다.")
 
-    if st.session_state.is_random_mode:
+    if st.session_state.is_random_mode or st.session_state.release_tab != "all":
         if st.button("🔙 일반 목록으로", use_container_width=True):
             st.session_state.is_random_mode = False
+            st.session_state.release_tab = "all"
+            if "tab" in st.query_params:
+                del st.query_params["tab"]
             st.session_state.all_media = []
+            st.session_state.page = 1
+            st.session_state.api_page = 1
+            st.session_state.has_next = True
             st.rerun()
 
 # 정렬 옵션 설정
@@ -3119,6 +3184,7 @@ current_filters = {
     "adult": s_adult,
     "rating": s_rating,
     "sort": st.session_state.sort_by,
+    "tab": st.session_state.release_tab,
 }
 
 _curr_nav_snapshot = {
@@ -3358,7 +3424,9 @@ if (
             and attempts < 5
         ):
             attempts += 1
-            fetch_size = 50 if (only_w or only_not_w) else 24
+            curr_rel_tab = st.session_state.release_tab
+            api_status = "NOT_YET_RELEASED" if curr_rel_tab in ("upcoming", "announced") else None
+            fetch_size = 50 if (only_w or only_not_w or api_status is not None) else 24
             use_local_target_filter = (
                 (only_w and has_active_filters)
                 or (target_ids is not None and len(target_ids) > 500)
@@ -3378,10 +3446,21 @@ if (
                 exclude_ids=exclude_ids,
                 include_adult=s_adult,
                 per_page=fetch_size,
+                status=api_status,
             )
 
             if data:
                 new_items = data["media"]
+                if curr_rel_tab == "upcoming":
+                    new_items = [
+                        m for m in new_items
+                        if m.get("seasonYear") or (m.get("startDate") or {}).get("year")
+                    ]
+                elif curr_rel_tab == "announced":
+                    new_items = [
+                        m for m in new_items
+                        if not (m.get("seasonYear") or (m.get("startDate") or {}).get("year"))
+                    ]
                 if only_w and has_active_filters:
                     new_items = [
                         m
@@ -3746,6 +3825,10 @@ with h_col1:
         st.title(f"🏢 '{new_studio_search}' 제작 작품 ({total_loaded}개)", anchor=False)
     elif new_search:
         st.title(f"🔍 '{new_search}' 검색 결과 ({total_loaded}개)", anchor=False)
+    elif st.session_state.release_tab == "upcoming":
+        st.title(f"🗓️ 미방영 애니 ({total_loaded}개)", anchor=False)
+    elif st.session_state.release_tab == "announced":
+        st.title(f"📢 제작 결정 애니 ({total_loaded}개)", anchor=False)
     elif st.session_state.sort_by == "트렌딩순":
         title_parts = []
         if s_year:

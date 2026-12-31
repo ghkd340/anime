@@ -3,7 +3,9 @@ import concurrent.futures
 from datetime import datetime, timedelta
 import hashlib
 import hmac
+import csv
 import html
+import io
 import re
 import json
 import random
@@ -59,24 +61,6 @@ st.markdown(
         background-color: #1e232d;
         margin-bottom: 12px;
     }
-    .trending-rank-badge {
-        position: absolute;
-        top: 10px;
-        left: 10px;
-        z-index: 2;
-        padding: 4px 10px;
-        border-radius: 999px;
-        font-size: 0.9rem;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: #ffffff;
-        background: rgba(15, 20, 30, 0.82);
-        backdrop-filter: blur(4px);
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-    }
-    .trending-rank-badge.rank-1 { background: rgba(245, 179, 1, 0.95); color: #1b1b1b; }
-    .trending-rank-badge.rank-2 { background: rgba(192, 199, 209, 0.95); color: #1b1b1b; }
-    .trending-rank-badge.rank-3 { background: rgba(205, 127, 50, 0.95); color: #ffffff; }
     .anime-poster-img {
         width: 100% !important;
         height: 100% !important;
@@ -709,6 +693,46 @@ def get_watch_at_sort_key(entry: dict) -> datetime:
     return datetime.min
 
 
+def parse_watch_dt(val):
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None) if val.tzinfo else val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=None) if dt.tzinfo else dt
+        except Exception:
+            return None
+    return None
+
+
+def format_watch_dt(val):
+    dt = parse_watch_dt(val)
+    return dt.strftime("%Y-%m-%d %H:%M") if dt else ""
+
+
+def get_watch_history_list(w_data):
+    if not isinstance(w_data, dict):
+        return []
+    raw_hist = w_data.get("watch_history")
+    parsed = []
+    if isinstance(raw_hist, list):
+        for item in raw_hist:
+            dt = parse_watch_dt(item)
+            if dt:
+                parsed.append(dt)
+    if not parsed:
+        at_dt = parse_watch_dt(w_data.get("at"))
+        if at_dt:
+            parsed.append(at_dt)
+    parsed.sort()
+    return parsed
+
+
 def normalize_watched_map(raw_map):
     if not isinstance(raw_map, dict):
         return {}
@@ -724,7 +748,7 @@ def normalize_watched_map(raw_map):
         if status_val not in ("watched", "wish", "dropped"):
             status_val = "watched"
         min_count = 1 if status_val == "watched" else 0
-        normalized[aid] = {
+        norm_entry = {
             "id": aid,
             "at": v.get("at"),
             "rating": clamp_rating(v.get("rating", 5.0 if status_val == "watched" else 0.0)),
@@ -732,6 +756,11 @@ def normalize_watched_map(raw_map):
             "count": sanitize_count(v.get("count", min_count), min_val=min_count, default=min_count),
             "status": status_val,
         }
+        if isinstance(v.get("watch_history"), list):
+            parsed_hist = [dt for dt in (parse_watch_dt(x) for x in v["watch_history"]) if dt]
+            if parsed_hist:
+                norm_entry["watch_history"] = sorted(parsed_hist)
+        normalized[aid] = norm_entry
     return normalized
 
 
@@ -845,7 +874,16 @@ def sync_user_data_to_session(user_email):
             st.session_state.mobile_cols = int(prefs["mobile_cols"])
 
 
-def update_db(anime_id, action="add", rating=5.0, comment="", count=1, status="watched", at_dt=None) -> bool:
+def update_db(
+    anime_id,
+    action="add",
+    rating=5.0,
+    comment="",
+    count=1,
+    status="watched",
+    at_dt=None,
+    watch_history=None,
+) -> bool:
     if not db or not st.session_state.get("logged_in"):
         return False
     user_email = st.session_state.user_info.get("email")
@@ -866,6 +904,11 @@ def update_db(anime_id, action="add", rating=5.0, comment="", count=1, status="w
                             "comment": str(comment or ""),
                             "count": sanitize_count(count, min_val=1 if status == "watched" else 0, default=1),
                             "status": status,
+                            **(
+                                {"watch_history": watch_history}
+                                if watch_history is not None
+                                else {}
+                            ),
                         }
                     }
                 },
@@ -1584,7 +1627,7 @@ if "last_filters" not in st.session_state:
     st.session_state.last_filters = {}
 if "sort_by" not in st.session_state:
     url_sort = st.query_params.get("sort", "트렌딩순")
-    valid_initial_sorts = ["트렌딩순", "인기도순", "평점순", "방영일순", "방영일 임박순", "내 평점순", "시청 순서순"]
+    valid_initial_sorts = ["트렌딩순", "인기도순", "평점순", "방영일순", "내 평점순", "시청 순서순"]
     st.session_state.sort_by = url_sort if url_sort in valid_initial_sorts else "트렌딩순"
 if "total_pages" not in st.session_state:
     st.session_state.total_pages = 1
@@ -1767,7 +1810,6 @@ def fetch_anime(
     per_page=24,
     show_error=True,
     status=None,
-    start_date_greater=None,
 ):
     if page * per_page > 4800:
         return None
@@ -1797,16 +1839,14 @@ def fetch_anime(
         base_vars["ex_ids"] = exclude_ids
     if status is not None:
         base_vars["status"] = status
-    if start_date_greater is not None:
-        base_vars["sdg"] = int(start_date_greater)
 
     # include_adult=True일 때는 isAdult 인자를 생략해 단일 페이지네이션으로 일반+성인물을 정확히 조회
     adult_clause = "" if include_adult else ", isAdult: false"
     query = f"""
-    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int], $status: MediaStatus, $sdg: FuzzyDateInt) {{
+    query ($y: Int, $s: MediaSeason, $p: Int, $sort: [MediaSort], $g: [String], $eg: [String], $q: String, $ids: [Int], $ex_ids: [Int], $status: MediaStatus) {{
       Page(page: $p, perPage: {per_page}) {{
         pageInfo {{ lastPage hasNextPage }}
-        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg, status: $status, startDate_greater: $sdg{adult_clause}) {{
+        media(id_in: $ids, id_not_in: $ex_ids, search: $q, season: $s, seasonYear: $y, type: ANIME, format_not: MUSIC, sort: $sort, genre_in: $g, genre_not_in: $eg, status: $status{adult_clause}) {{
           {media_fields}
         }}
       }}
@@ -1888,19 +1928,52 @@ def fetch_random_anime(
     return None
 
 
-def save_watched_entry(a_id, u_score, u_comment, u_count, status):
+def save_watched_entry(a_id, u_score, u_comment, u_count, status, watch_history=None):
     now_dt = datetime.now()
-    if update_db(a_id, "add", u_score, u_comment, u_count, status=status, at_dt=now_dt):
+    clean_count = sanitize_count(u_count, min_val=1 if status == "watched" else 0, default=1)
+    existing = (st.session_state.watched_list or {}).get(a_id, {})
+    prev_status = existing.get("status")
+    prev_count = sanitize_count(existing.get("count", 0), min_val=0, default=0)
+
+    if watch_history is not None:
+        new_hist = sorted([dt for dt in (parse_watch_dt(x) for x in watch_history) if dt])
+    elif status == "watched":
+        prev_hist = get_watch_history_list(existing) if prev_status == "watched" else []
+        if not prev_hist:
+            new_hist = [now_dt]
+        elif clean_count > prev_count:
+            new_hist = list(prev_hist) + [now_dt] * (clean_count - prev_count)
+        else:
+            new_hist = list(prev_hist)
+    else:
+        new_hist = None
+
+    effective_at = new_hist[-1] if new_hist else now_dt
+    hist_to_store = new_hist if new_hist is not None else None
+
+    if update_db(
+        a_id,
+        "add",
+        u_score,
+        u_comment,
+        clean_count,
+        status=status,
+        at_dt=effective_at,
+        watch_history=hist_to_store,
+    ):
         if st.session_state.watched_list is None:
             st.session_state.watched_list = {}
-        st.session_state.watched_list[a_id] = {
+        entry = {
             "id": int(a_id),
-            "at": now_dt,
+            "at": effective_at,
             "rating": clamp_rating(u_score),
             "comment": str(u_comment or ""),
-            "count": sanitize_count(u_count, min_val=1 if status == "watched" else 0, default=1),
+            "count": clean_count,
             "status": status,
         }
+        if hist_to_store is not None:
+            entry["watch_history"] = hist_to_store
+        st.session_state.watched_list[a_id] = entry
         st.session_state.action_cnt += 1
         st.rerun()
 
@@ -1975,8 +2048,48 @@ def show_anime_modal_dialog(anime):
                     key=f"dlg_comm_edit_{a_id}_{ac}",
                 )
 
-                if st.button("업데이트", key=f"dlg_btn_update_{a_id}_{ac}", use_container_width=True, type="primary"):
-                    save_watched_entry(a_id, u_score, u_comment, u_count, "watched")
+                with st.container(key=f"mobile_2col_dlg_watch_edit_{a_id}_{ac}"):
+                    we1, we2 = st.columns(2)
+                    with we1:
+                        if st.button("업데이트", key=f"dlg_btn_update_{a_id}_{ac}", use_container_width=True, type="primary"):
+                            save_watched_entry(a_id, u_score, u_comment, u_count, "watched")
+                    with we2:
+                        if st.button("🔄 정주행 +1회", key=f"dlg_btn_rewatch_{a_id}_{ac}", use_container_width=True):
+                            curr_hist = get_watch_history_list(w_data)
+                            new_hist = list(curr_hist) + [datetime.now()]
+                            save_watched_entry(
+                                a_id,
+                                u_score,
+                                u_comment,
+                                max(safe_count + 1, len(new_hist)),
+                                "watched",
+                                watch_history=new_hist,
+                            )
+
+                hist_list = get_watch_history_list(w_data)
+                with st.expander(f"📅 시청 이력 ({len(hist_list)}건)"):
+                    if hist_list:
+                        for h_idx, h_dt in enumerate(hist_list):
+                            hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
+                            with hc1:
+                                st.caption(f"{h_idx + 1}회차 · {h_dt.strftime('%Y-%m-%d %H:%M')}")
+                            with hc2:
+                                if len(hist_list) > 1 and st.button(
+                                    "✕",
+                                    key=f"dlg_del_hist_{a_id}_{ac}_{h_idx}",
+                                    help="이 시청 기록 삭제",
+                                ):
+                                    trimmed = [x for idx, x in enumerate(hist_list) if idx != h_idx]
+                                    save_watched_entry(
+                                        a_id,
+                                        u_score,
+                                        u_comment,
+                                        max(1, len(trimmed)),
+                                        "watched",
+                                        watch_history=trimmed,
+                                    )
+                    else:
+                        st.caption("저장된 시청 시각이 없습니다.")
 
                 st.divider()
                 if st.button("시청 기록 삭제", key=f"dlg_btn_delete_{a_id}_{ac}", use_container_width=True):
@@ -2737,6 +2850,38 @@ with st.sidebar:
             else:
                 st.caption("시청 완료 데이터가 없습니다.")
 
+        with st.expander("📅 시청 다이어리"):
+            diary_entries = []
+            for aid, info in current_watched.items():
+                if info.get("status", "watched") != "watched":
+                    continue
+                hist = get_watch_history_list(info)
+                total_r = len(hist)
+                for r_idx, dt_val in enumerate(hist, start=1):
+                    diary_entries.append(
+                        (dt_val, aid, r_idx, total_r, clamp_rating(info.get("rating", 0.0)))
+                    )
+            if diary_entries:
+                diary_entries.sort(key=lambda x: x[0], reverse=True)
+                d_meta_map = get_watched_metadata(list({x[1] for x in diary_entries}))
+                grouped = {}
+                for dt_val, aid, r_idx, total_r, r_score in diary_entries:
+                    ym_key = dt_val.strftime("%Y년 %m월")
+                    grouped.setdefault(ym_key, []).append((dt_val, aid, r_idx, total_r, r_score))
+                for ym_key in list(grouped.keys())[:12]:
+                    rows = grouped[ym_key]
+                    st.markdown(f"**{ym_key}** ({len(rows)}건)")
+                    for dt_val, aid, r_idx, total_r, r_score in rows[:30]:
+                        m = d_meta_map.get(aid, {})
+                        t_info = m.get("title") or {}
+                        title_str = t_info.get("native") or t_info.get("romaji") or f"ID {aid}"
+                        round_str = f" · {r_idx}회차" if total_r > 1 else ""
+                        st.caption(
+                            f"{dt_val.strftime('%m/%d')} · {title_str}{round_str} · ★{r_score:.1f}"
+                        )
+            else:
+                st.caption("아직 시청 다이어리 기록이 없습니다.")
+
         with st.expander("💾 데이터 내보내기/가져오기"):
             if watched_count > 0:
                 if st.button("📦 내보낼 데이터 준비하기", use_container_width=True):
@@ -2745,25 +2890,59 @@ with st.sidebar:
                         meta_map = get_watched_metadata(watched_ids)
 
                         export_dict = {}
+                        csv_buf = io.StringIO()
+                        csv_writer = csv.writer(csv_buf)
+                        csv_writer.writerow(["ID", "제목", "상태", "평점", "횟수/화수", "최근시청일", "전체시청이력", "코멘트"])
+
                         for aid, info in current_watched.items():
                             meta = meta_map.get(aid, {})
+                            t_info = meta.get("title") or {"native": "Unknown", "romaji": "Unknown"}
+                            title_str = t_info.get("native") or t_info.get("romaji") or "Unknown"
                             at_val = info.get("at")
                             at_iso = at_val.isoformat() if hasattr(at_val, "isoformat") else (str(at_val) if at_val else None)
+                            hist_list = get_watch_history_list(info)
+                            hist_isos = [h.isoformat() for h in hist_list]
+                            hist_display = " / ".join(h.strftime("%Y-%m-%d %H:%M") for h in hist_list)
+                            st_val = info.get("status", "watched")
+                            rating_val = clamp_rating(info.get("rating", 5.0))
+                            count_val = info.get("count", 1)
+                            comment_val = info.get("comment", "")
+
                             export_dict[str(aid)] = {
-                                "title": meta.get("title", {"native": "Unknown", "romaji": "Unknown"}),
-                                "rating": clamp_rating(info.get("rating", 5.0)),
-                                "comment": info.get("comment", ""),
-                                "count": info.get("count", 1),
-                                "status": info.get("status", "watched"),
+                                "title": t_info,
+                                "rating": rating_val,
+                                "comment": comment_val,
+                                "count": count_val,
+                                "status": st_val,
                                 "at": at_iso,
+                                "watch_history": hist_isos,
                             }
+                            csv_writer.writerow([
+                                aid,
+                                title_str,
+                                st_val,
+                                rating_val,
+                                count_val,
+                                format_watch_dt(at_val),
+                                hist_display,
+                                comment_val,
+                            ])
 
                         json_str = json.dumps(export_dict, ensure_ascii=False, indent=2)
+                        csv_bytes = csv_buf.getvalue().encode("utf-8-sig")
+                        today_tag = datetime.now().strftime("%Y%m%d")
                         st.download_button(
                             label="📥 JSON 다운로드",
                             data=json_str,
-                            file_name=f"anime_archive_{datetime.now().strftime('%Y%m%d')}.json",
+                            file_name=f"anime_archive_{today_tag}.json",
                             mime="application/json",
+                            use_container_width=True,
+                        )
+                        st.download_button(
+                            label="📊 CSV 다운로드 (엑셀용)",
+                            data=csv_bytes,
+                            file_name=f"anime_archive_{today_tag}.csv",
+                            mime="text/csv",
                             use_container_width=True,
                         )
             else:
@@ -2796,9 +2975,14 @@ with st.sidebar:
                                 status_val = "watched"
                             min_count = 1 if status_val == "watched" else 0
                             preserved_at = v.get("at") or (existing_map.get(aid) or {}).get("at") or datetime.now()
+                            imp_hist = None
+                            if isinstance(v.get("watch_history"), list):
+                                parsed_hist = [dt for dt in (parse_watch_dt(x) for x in v["watch_history"]) if dt]
+                                if parsed_hist:
+                                    imp_hist = sorted(parsed_hist)
                             valid_data[aid] = {
                                 "id": aid,
-                                "at": preserved_at,
+                                "at": imp_hist[-1] if imp_hist else preserved_at,
                                 "rating": clamp_rating(
                                     v.get("rating", 5.0 if status_val == "watched" else 0.0)
                                 ),
@@ -2807,6 +2991,7 @@ with st.sidebar:
                                     v.get("count", min_count), min_val=min_count, default=min_count
                                 ),
                                 "status": status_val,
+                                **({"watch_history": imp_hist} if imp_hist else {}),
                             }
 
                         if valid_data:
@@ -3147,11 +3332,6 @@ with st.sidebar:
 
 # 정렬 옵션 설정
 sort_map = {"트렌딩순": "TRENDING_DESC", "인기도순": "POPULARITY_DESC", "평점순": "SCORE_DESC", "방영일순": "START_DATE_DESC"}
-if st.session_state.release_tab == "upcoming":
-    sort_map = {"방영일 임박순": "START_DATE", **sort_map}
-elif st.session_state.sort_by == "방영일 임박순":
-    st.session_state.sort_by = "인기도순"
-    st.session_state.sort_selector = "인기도순"
 if st.session_state.logged_in and only_w:
     sort_map["내 평점순"] = "MY_SCORE_DESC"
     sort_map["시청 순서순"] = "WATCH_AT_DESC"
@@ -3453,16 +3633,7 @@ if (
 
             if data:
                 new_items = data["media"]
-                if curr_rel_tab == "upcoming" and api_sort == "START_DATE":
-                    new_items = sorted(
-                        new_items,
-                        key=lambda m: (
-                            (m.get("startDate") or {}).get("year") or m.get("seasonYear") or 9999,
-                            (m.get("startDate") or {}).get("month") or 13,
-                            (m.get("startDate") or {}).get("day") or 32,
-                        ),
-                    )
-                elif curr_rel_tab == "announced":
+                if curr_rel_tab == "announced":
                     new_items = [
                         m for m in new_items
                         if not (m.get("seasonYear") or (m.get("startDate") or {}).get("year"))
@@ -3681,7 +3852,7 @@ if new_studio_search:
 
 
 # 7. 메인 화면 렌더링
-def render_anime_card_grid(items, key_prefix, show_rank=False):
+def render_anime_card_grid(items, key_prefix):
     f_map = {
         "TV": "TV",
         "TV_SHORT": "TV (Short)",
@@ -3749,13 +3920,8 @@ def render_anime_card_grid(items, key_prefix, show_rank=False):
                         or anime.get("coverImage", {}).get("large")
                         or NO_IMG_PORTRAIT
                     )
-                    rank_html = ""
-                    if show_rank:
-                        rank_num = i + j + 1
-                        rank_cls = f" rank-{rank_num}" if rank_num in (1, 2, 3) else ""
-                        rank_html = f'<div class="trending-rank-badge{rank_cls}">#{rank_num}</div>'
                     st.markdown(
-                        f'<div class="anime-poster-wrap">{rank_html}'
+                        f'<div class="anime-poster-wrap">'
                         f'<img src="{safe_text(cover_img)}" class="anime-poster-img" alt="{safe_text(title)}" />'
                         f'</div>',
                         unsafe_allow_html=True,
@@ -3947,7 +4113,7 @@ if new_va_search:
                             st.session_state.pending_title_search = item["anime_title"]
                             st.rerun()
                 st.write("")
-            st.write("---")
+            st.divider()
 
 # --- 캐릭터 검색 결과 렌더링 ---
 elif new_char_search:
@@ -4035,7 +4201,7 @@ elif new_char_search:
                             st.session_state.pending_title_search = item["anime_title"]
                             st.rerun()
                 st.write("")
-            st.write("---")
+            st.divider()
 
 # --- 제작사 검색 결과 렌더링 ---
 elif new_studio_search:
@@ -4049,14 +4215,10 @@ else:
     if not anime_list:
         st.info("데이터가 없습니다.")
     else:
-        render_anime_card_grid(
-            anime_list,
-            key_prefix="btn_open_dlg",
-            show_rank=False,
-        )
+        render_anime_card_grid(anime_list, key_prefix="btn_open_dlg")
 
         # 하단 네비게이션 로직
-        st.write("---")
+        st.divider()
         if st.session_state.is_random_mode:
             if st.button("🎲 랜덤 작품 더 보기", use_container_width=True):
                 with st.spinner("새로운 랜덤 작품 찾는 중..."):

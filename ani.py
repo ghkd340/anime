@@ -5143,7 +5143,7 @@ def render_anime_card_grid(items, key_prefix, reason_map=None):
                         f"""
                     <div class="anime-card-container">
                         <div class='anime-title-box'>{safe_text(title)}</div>
-                        <div style='font-size: 0.75rem; color: #888; margin-top: -10px; margin-bottom: 5px; height: 1.1rem; line-height: 1.1rem;'>{safe_text(a_format)}</div>
+                        <div style='font-size: 0.75rem; color: #888; margin-top: 4px; margin-bottom: 4px; height: 1.1rem; line-height: 1.1rem;'>{safe_text(a_format)}</div>
                         <div class='anime-info-box'>📅 {safe_text(a_year)}년 {safe_text(a_season)}</div>
                         {score_html}
                         {comment_html}

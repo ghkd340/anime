@@ -1510,6 +1510,7 @@ def fetch_studio_media(studio_name, max_items=250):
             trailer { id site }
             startDate { year month day }
             format
+            episodes
             genres
             isAdult
             studios(isMain: true) {
@@ -1875,7 +1876,7 @@ def fetch_anime(
         return None
 
     media_fields = """
-    id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format genres
+    id title { native romaji } coverImage { extraLarge large } averageScore popularity siteUrl season seasonYear trailer { id site } startDate { year month day } format episodes genres
     studios(isMain: true) { nodes { id name } }
     """
 
@@ -5055,6 +5056,14 @@ def render_anime_card_grid(items, key_prefix, reason_map=None):
 
                     title = anime["title"]["native"] or anime["title"]["romaji"]
                     a_format = f_map.get(anime.get("format"), anime.get("format") or "Unknown")
+                    a_eps = anime.get("episodes")
+                    if a_eps:
+                        try:
+                            _ep_int = int(a_eps)
+                            if _ep_int > 0 and not (anime.get("format") == "MOVIE" and _ep_int == 1):
+                                a_format = f"{a_format} · {_ep_int}화"
+                        except (TypeError, ValueError):
+                            pass
                     a_year = anime.get("seasonYear") or "미정"
                     a_season = s_map.get(anime.get("season"), "")
 

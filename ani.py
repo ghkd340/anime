@@ -198,7 +198,7 @@ st.markdown(
         justify-content: center !important;
     }
     .anime-title-box {
-        margin-top: 15px !important; height: 3.5rem !important;
+        margin-top: 0px !important; height: 3.5rem !important;
         line-height: 1.75rem !important; font-size: 1.1rem;
         font-weight: 700; overflow: hidden; display: -webkit-box;
         -webkit-line-clamp: 2; -webkit-box-orient: vertical;
@@ -1724,7 +1724,7 @@ if st.session_state.mobile_cols == 2:
                 margin-bottom: 6px !important;
             }
             [class*="st-key-anime_grid_row_"] .anime-title-box {
-                margin-top: 8px !important;
+                margin-top: 0px !important;
                 height: 2.8rem !important;
                 line-height: 1.4rem !important;
                 font-size: 0.92rem !important;
